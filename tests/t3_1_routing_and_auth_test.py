@@ -905,6 +905,61 @@ class T31RoutingAndAuthTest(unittest.TestCase):
         self.assertIn('[REDACTED]', ctx_ssrf.exception.details.get('url_audit', ''))
         self.assertNotIn(canary_tok, json.dumps(ctx_ssrf.exception.payload()))
 
+    def test_managed_frontend_static_and_editor_alias_routes(self):
+        import sys
+        import types
+        import urllib.request
+        from unittest.mock import patch
+        sys.modules.setdefault('aiohttp', types.ModuleType('aiohttp'))
+        from app.runtime import BoundNativeClient
+        store = TaskStore(self.root / 'managed_frontend.sqlite3')
+        authority = FakeAuthority(request_id(), request_id())
+        runtime = FakeManagedRuntime('http://appr-fe.verdantflare-app.svc.cluster.local:8188')
+        manager = InstanceManager(store, authority, runtime)
+        fe_dir = self.root / 'frontend_managed'
+        (fe_dir / 'vf').mkdir(parents=True, exist_ok=True)
+        (fe_dir / 'vf-embed.html').write_text('<!doctype html><title>ComfyUI</title>', encoding='utf-8')
+        (fe_dir / 'vf' / 'host-bridge.mjs').write_text('export function attachHostBridge() {}', encoding='utf-8')
+        manager.configure_workspace(self.access, fe_dir)
+
+        created = manager.create(self.owner, {
+            'idempotency_key': request_id(),
+            'name': 'Managed Frontend Bridge Lab',
+            'profile_id': 'gpu-shared',
+        })
+        iid = created['instance_id']
+        alias = 'comfyui' + iid.replace('-', '')
+        manager.start(self.owner, iid, {'idempotency_key': request_id()})
+
+        server = Server(('127.0.0.1', 0), None, APP_TOKEN, manager=manager)
+        port = self._serve(server)
+
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/internal/frontend/vf/host-bridge.mjs',
+            headers={'Authorization': f'Bearer {APP_TOKEN}'},
+            method='GET',
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn('attachHostBridge', resp.read().decode('utf-8'))
+
+        with patch.object(BoundNativeClient, 'identity', return_value=runtime.boots_by_gen[(iid, 1)]):
+            open_req = urllib.request.Request(
+                f'http://127.0.0.1:{port}/internal/editor/{alias}/open',
+                data=json.dumps({'client_id': str(uuid.uuid4())}).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {APP_TOKEN}',
+                    'Content-Type': 'application/json',
+                    'X-User-Id': self.owner.user_id,
+                    'X-Organization-Id': self.owner.organization_id,
+                },
+                method='POST',
+            )
+            with urllib.request.urlopen(open_req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                opened = json.loads(resp.read().decode('utf-8'))
+                self.assertIn('session_id', opened)
+
 
 if __name__ == '__main__':
     unittest.main()

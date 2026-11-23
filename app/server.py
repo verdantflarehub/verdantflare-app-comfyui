@@ -284,6 +284,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 from .editor_transport import action
                 _, _, editor = manager.services(principal, parts[0])
                 return self.reply(200, action(editor, principal, parts[1], self.body()))
+            managed_editor_prefix = '/internal/editor/'
+            if manager is not None and self.path.startswith(managed_editor_prefix):
+                parts = self.path[len(managed_editor_prefix):].split('/')
+                if len(parts) != 2 or not parts[0].startswith('comfyui'):
+                    raise Error('NOT_FOUND', 404)
+                suffix = parts[0][len('comfyui'):]
+                if len(suffix) != 32 or not all(c in '0123456789abcdef' for c in suffix):
+                    raise Error('NOT_FOUND', 404)
+                inst_id = f'{suffix[:8]}-{suffix[8:12]}-{suffix[12:16]}-{suffix[16:20]}-{suffix[20:]}'
+                from .editor_transport import action, send_events
+                app_inst, _, editor = manager.services(principal, inst_id)
+                app_inst.authorize_instance(parts[0], principal)
+                value = action(editor, principal, parts[1], self.body())
+                if parts[1] == 'events':
+                    return send_events(self, editor, value)
+                return self.reply(200, value)
             app = self.server.app
             target_alias = None
             if self.path.startswith('/internal/mcp/'):
@@ -496,12 +512,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.wfile.write(raw)
                 return
-            if self.path.startswith('/internal/frontend/') and self.server.editor:
+            frontend_root = (
+                self.server.editor.frontend
+                if self.server.editor is not None
+                else getattr(manager, 'frontend', None)
+            )
+            if self.path.startswith('/internal/frontend/') and frontend_root is not None:
                 tokens = self.headers.get_all('Authorization', [])
                 if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), ('Bearer ' + self.server.token).encode()):
                     raise Error('UNAUTHENTICATED', 401)
                 from .editor_transport import static_asset
-                raw, mime = static_asset(self.server.editor.frontend, self.path[len('/internal/frontend/'):])
+                raw, mime = static_asset(frontend_root, self.path[len('/internal/frontend/'):])
                 self.send_response(200)
                 self.send_header('Content-Type', mime)
                 self.send_header('Content-Length', str(len(raw)))
