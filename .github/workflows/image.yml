@@ -57,18 +57,60 @@ jobs:
           registry: ${{ steps.image.outputs.endpoint }}
           username: ${{ secrets.REGISTRY_USER_ALIYUN }}
           password: ${{ secrets.REGISTRY_PASSWORD_ALIYUN }}
+      - name: Check partial release recovery and CUDA base reuse
+        id: plan
+        env:
+          IMAGE: ${{ steps.image.outputs.tag }}
+          ENDPOINT: ${{ steps.image.outputs.endpoint }}
+          COMPONENT: ${{ matrix.component }}
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          same_version=false
+          if [[ ! "$BEFORE" =~ ^0+$ ]]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE" || true
+            prev_ver="$(git show "$BEFORE:VERSION" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [[ "$prev_ver" == "${VERSION}" ]]; then
+              same_version=true
+            fi
+          fi
+          if [[ "$same_version" == "true" ]] && docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "target=" >> "$GITHUB_OUTPUT"
+            echo "base_worker_image=python:3.12.12-slim-bookworm" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          base_ref="${ENDPOINT}/${IMAGE_NAME}:comfyui-worker-v0.1.25@sha256:6a5f7c4e5106bd550098c94168d85ed65bc66898a77dc0ccb0a972c3e77607d5"
+          req_sha="$(sha256sum requirements-runtime.lock | awk '{print $1}')"
+          ups_sha="$(sha256sum upstream.lock.json | awk '{print $1}')"
+          if [[ ( "$COMPONENT" == "comfyui-worker" || "$COMPONENT" == "comfyui-worker-s6-fault" ) \
+                && "$req_sha" == "b4da4674430274aa8eefbe1d998ec1c7dee06f79b42c206342c17542748585f1" \
+                && "$ups_sha" == "4455ece075e44a3b227bc4985a177c749e4665211e8c0f2810ff3ca3773f103b" ]] \
+             && docker buildx imagetools inspect "$base_ref" >/dev/null 2>&1; then
+            echo "target=overlay" >> "$GITHUB_OUTPUT"
+            echo "base_worker_image=$base_ref" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=full" >> "$GITHUB_OUTPUT"
+            echo "base_worker_image=python:3.12.12-slim-bookworm" >> "$GITHUB_OUTPUT"
+          fi
       - name: Refuse an existing release tag
+        if: steps.plan.outputs.skip != 'true'
         env:
           IMAGE: ${{ steps.image.outputs.tag }}
         run: bash scripts/check-image-absent.sh
       - name: Build and publish versioned image
+        if: steps.plan.outputs.skip != 'true'
         id: publish
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
+          target: ${{ steps.plan.outputs.target }}
           build-args: |
             APP_VERSION=${{ env.VERSION }}
+            BASE_WORKER_IMAGE=${{ steps.plan.outputs.base_worker_image }}
             ${{ matrix.build_args }}
           push: true
           platforms: linux/amd64
@@ -77,8 +119,11 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}
           provenance: false
           sbom: false
+      - name: Print published image digest
+        if: steps.plan.outputs.skip != 'true'
+        run: echo "PUBLISHED_DIGEST_${{ matrix.component }}=${{ steps.publish.outputs.digest }}"
       - name: Extract Dashboard materials from the published image digest
-        if: matrix.component == 'comfyui'
+        if: matrix.component == 'comfyui' && steps.plan.outputs.skip != 'true'
         env:
           APP_IMAGE: ${{ steps.image.outputs.tag }}
           APP_IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
@@ -96,13 +141,13 @@ jobs:
           docker cp "$release_container:/opt/vf/VERSION" build/dashboard-release/VERSION
           docker cp "$release_container:/opt/vf/management-release.json" build/dashboard-release/management-release.json
       - name: Write immutable release material index
-        if: matrix.component == 'comfyui'
+        if: matrix.component == 'comfyui' && steps.plan.outputs.skip != 'true'
         env:
           APP_IMAGE: ${{ steps.image.outputs.tag }}
           APP_IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
         run: python3 scripts/prepare_release.py --bundle build/dashboard-release
       - name: Upload Dashboard release materials
-        if: matrix.component == 'comfyui'
+        if: matrix.component == 'comfyui' && steps.plan.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: comfyui-dashboard-v${{ env.VERSION }}
