@@ -6,6 +6,12 @@
     || new URLSearchParams(location.hash.slice(1)).get('parent_origin');
   if (!expectedOrigin || new URL(expectedOrigin).origin !== expectedOrigin) throw new Error('EMBED_ORIGIN_REQUIRED');
   const MAX_BODY = 1024 * 1024;
+  const MAX_OBJECT_INFO_BODY = 8 * 1024 * 1024;
+  const responseMaxBytes = path => {
+    const raw = String(path || '').split('?')[0];
+    const clean = raw.startsWith('/api/') ? raw.slice(4) : raw;
+    return (clean === '/object_info' || /^\/object_info\/[A-Za-z0-9_.-]{1,96}$/.test(clean)) ? MAX_OBJECT_INFO_BODY : MAX_BODY;
+  };
   let port, epoch;
   const pending = new Map();
   const sockets = new Set();
@@ -90,7 +96,7 @@
     return new Promise((resolve, reject) => {
       const id = crypto.randomUUID();
       const timeout = setTimeout(() => { pending.delete(id); reject(Error('EMBED_REQUEST_TIMEOUT')); }, 30000);
-      pending.set(id, { resolve, reject, timeout });
+      pending.set(id, { resolve, reject, timeout, maxBytes: responseMaxBytes(request.path) });
       send({ kind: 'request', id, request });
     });
   };
@@ -156,7 +162,8 @@
         const item = pending.get(data.id);
         if (!item) return;
         clearTimeout(item.timeout); pending.delete(data.id);
-        if (typeof data.body !== 'string' || new TextEncoder().encode(data.body).byteLength > MAX_BODY || !Number.isInteger(data.status) || data.status < 200 || data.status > 599) { item.reject(Error('EMBED_INVALID_RESPONSE')); return; }
+        const maxResp = item.maxBytes || MAX_BODY;
+        if (typeof data.body !== 'string' || new TextEncoder().encode(data.body).byteLength > maxResp || !Number.isInteger(data.status) || data.status < 200 || data.status > 599) { item.reject(Error('EMBED_INVALID_RESPONSE')); return; }
         item.resolve(new Response(data.status === 204 || data.status === 304 ? null : data.body, { status: data.status, headers: { 'Content-Type': 'application/json' } }));
       } else if (data.kind === 'socket') {
         for (const socket of sockets) socket.emit('message', new MessageEvent('message', { data: JSON.stringify(data.payload) }));

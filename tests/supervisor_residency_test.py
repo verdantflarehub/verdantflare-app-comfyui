@@ -380,7 +380,9 @@ class SupervisorAsyncLifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(state['gpu_epoch'], 0)
         async with self.session.get(self.base_url + '/object_info', headers=self._headers(editor=True)) as resp:
             self.assertEqual(resp.status, 200)
-            self.assertEqual(await resp.json(), {})
+            standby_info = await resp.json()
+            self.assertIn('CheckpointLoaderSimple', standby_info)
+            self.assertIn('KSampler', standby_info)
         async with self.session.ws_connect(self.base_url + '/ws', headers=self._headers(editor=True)) as ws:
             first = await ws.receive_json()
             second = await ws.receive_json()

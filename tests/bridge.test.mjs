@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedJSON, validateRequest, MAX_BODY } from '../frontend/bridge-policy.mjs';
+import { boundedJSON, validateRequest, MAX_BODY, MAX_OBJECT_INFO_BODY } from '../frontend/bridge-policy.mjs';
 import { attachHostBridge } from '../frontend/host-bridge.mjs';
 
 const get = path => ({ method: 'GET', path });
@@ -88,6 +88,16 @@ test('oversize backend responses and internal errors return a redacted failure',
     try { const result = await rpc(c.child); assert.equal(result.status, 403); assert.ok(!result.body.includes('private')); }
     finally { c.close(); }
   }
+});
+test('hot /api/object_info responses above 1 MB and below 8 MB succeed across bridge', async () => {
+  const bigSchema = JSON.stringify({ CustomNode: { description: 'x'.repeat(2 * 1024 * 1024) } });
+  assert.ok(bigSchema.length > MAX_BODY && bigSchema.length < MAX_OBJECT_INFO_BODY);
+  const c = connect({ request: async () => ({ status: 200, body: bigSchema }) });
+  try {
+    const ok = await rpc(c.child, { id: 'obj-ok', request: get('/api/object_info') });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body.length, bigSchema.length);
+  } finally { c.close(); }
 });
 test('subscription is unique and is stopped on disposal', async () => {
   let subscriptions = 0, stops = 0;

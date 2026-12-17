@@ -77,7 +77,7 @@ DEFAULT_STANDBY_METADATA = {
     '/system_stats': {'system': {'comfyui_version': 'standby', 'os': sys.platform}, 'devices': []},
     '/extensions': [],
     '/embeddings': [],
-    '/models': ['checkpoints', 'clip', 'vae', 'loras', 'controlnet', 'upscale_models'],
+    '/models': ['checkpoints', 'unet', 'clip', 'vae', 'loras', 'controlnet', 'upscale_models', 'ipadapter', 'embeddings'],
     '/prompt': {'exec_info': {'queue_remaining': 0}},
     '/workflow_templates': {},
     '/experiment/models': {},
@@ -94,6 +94,8 @@ from .workspace_io import (
     materialize_task_input_bytes,
     scrub_task_workspace_dirs,
 )
+
+DEFAULT_STANDBY_METADATA['/object_info'] = deepcopy(STANDBY_D4A_OBJECT_INFO)
 
 
 def _canonical_uuid(value) -> bool:
@@ -2672,38 +2674,51 @@ class Supervisor:
             sorted_names = sorted(names)
             discovered[sub] = sorted_names
             self.cache.put('/models/' + sub, sorted_names)
-        slot_map = {
-            'CheckpointLoaderSimple': (('ckpt_name', 'checkpoints'),),
-            'UNETLoader': (('unet_name', 'unet'),),
-            'CLIPLoader': (('clip_name', 'clip'),),
-            'DualCLIPLoader': (('clip_name1', 'clip'), ('clip_name2', 'clip')),
-            'VAELoader': (('vae_name', 'vae'),),
-            'LoraLoader': (('lora_name', 'loras'),),
-            'LoraLoaderModelOnly': (('lora_name', 'loras'),),
-            'ControlNetLoader': (('control_net_name', 'controlnet'),),
-            'UpscaleModelLoader': (('model_name', 'upscale_models'),),
-            'IPAdapterModelLoader': (('ipadapter_file', 'ipadapter'),),
-        }
-        updated_standby = json.loads(json.dumps(self.standby_object_info))
-        for cls_name, bindings in slot_map.items():
-            if cls_name in updated_standby and isinstance(updated_standby[cls_name], dict):
-                req = updated_standby[cls_name].get('input', {}).get('required', {})
-                for slot_key, sub_key in bindings:
-                    if slot_key in req and discovered.get(sub_key):
-                        req[slot_key] = [discovered[sub_key]]
+        slot_map = self._MODEL_LOADER_SLOT_MAP
+        updated_standby = self._merge_discovered_models_into_object_info(self.standby_object_info, discovered)
         self.standby_object_info = updated_standby
 
-        cached_obj = self.cache.get('/object_info')
+        cached_obj = self.cache._entries.get('/object_info')
         if isinstance(cached_obj, dict) and cached_obj:
-            updated_obj = json.loads(json.dumps(cached_obj))
-            for cls_name, bindings in slot_map.items():
-                if cls_name in updated_obj and isinstance(updated_obj[cls_name], dict):
-                    req = updated_obj[cls_name].get('input', {}).get('required', {})
-                    for slot_key, sub_key in bindings:
-                        if slot_key in req and discovered.get(sub_key):
-                            req[slot_key] = [discovered[sub_key]]
-            self.cache.put('/object_info', updated_obj)
+            self.cache.put('/object_info', self._merge_discovered_models_into_object_info(cached_obj, discovered))
         return discovered
+
+    _MODEL_LOADER_SLOT_MAP = {
+        'CheckpointLoaderSimple': (('ckpt_name', 'checkpoints'),),
+        'UNETLoader': (('unet_name', 'unet'),),
+        'CLIPLoader': (('clip_name', 'clip'),),
+        'DualCLIPLoader': (('clip_name1', 'clip'), ('clip_name2', 'clip')),
+        'VAELoader': (('vae_name', 'vae'),),
+        'LoraLoader': (('lora_name', 'loras'),),
+        'LoraLoaderModelOnly': (('lora_name', 'loras'),),
+        'ControlNetLoader': (('control_net_name', 'controlnet'),),
+        'UpscaleModelLoader': (('model_name', 'upscale_models'),),
+        'IPAdapterModelLoader': (('ipadapter_file', 'ipadapter'),),
+    }
+
+    @classmethod
+    def _merge_discovered_models_into_object_info(cls, obj_info, discovered):
+        if not isinstance(obj_info, dict):
+            return obj_info
+        updated = json.loads(json.dumps(obj_info))
+        for cls_name, bindings in cls._MODEL_LOADER_SLOT_MAP.items():
+            node_spec = updated.get(cls_name)
+            if not isinstance(node_spec, dict):
+                continue
+            req = node_spec.get('input', {}).get('required', {})
+            if not isinstance(req, dict):
+                continue
+            for slot_key, sub_key in bindings:
+                catalog_names = discovered.get(sub_key) or []
+                if slot_key not in req or not catalog_names:
+                    continue
+                slot_def = req[slot_key]
+                if isinstance(slot_def, list) and slot_def and isinstance(slot_def[0], list):
+                    merged = sorted({*(s for s in slot_def[0] if isinstance(s, str)), *catalog_names})
+                    req[slot_key] = [merged, *slot_def[1:]]
+                else:
+                    req[slot_key] = [list(catalog_names)]
+        return updated
 
     async def _handle_logs_query(self, request):
         try:
@@ -2841,6 +2856,7 @@ class Supervisor:
                     return Guard.reject('ENGINE_STILL_RUNNING', 409)
         try:
             scrub_task_workspace_dirs(self.workspace_root, task_id=tid)
+            self._scan_models_without_gpu()
         except WorkspaceIOError as exc:
             return Guard.reject(exc.code, exc.status)
         except OSError:
@@ -3159,13 +3175,27 @@ class Supervisor:
                         live_lineage, 'GET', request.path, editor=True, query=dict(request.query) or None)
                     if status == 200:
                         try:
-                            self.cache.put(request.path, decode(raw))
+                            decoded_payload = decode(raw)
+                            if request.path == '/object_info' and isinstance(decoded_payload, dict):
+                                discovered = self._scan_models_without_gpu()
+                                decoded_payload = self._merge_discovered_models_into_object_info(decoded_payload, discovered)
+                                self.cache.put(request.path, decoded_payload)
+                                return web.json_response(decoded_payload, headers={'Cache-Control': 'no-store'})
+                            if request.path.startswith('/models/') and isinstance(decoded_payload, list):
+                                sub = request.path.rsplit('/', 1)[1]
+                                discovered = self._scan_models_without_gpu()
+                                merged_models = sorted({*(x for x in decoded_payload if isinstance(x, str)), *discovered.get(sub, [])})
+                                self.cache.put(request.path, merged_models)
+                                return web.json_response(merged_models, headers={'Cache-Control': 'no-store'})
+                            self.cache.put(request.path, decoded_payload)
                         except Exception:
                             pass
                     return web.Response(status=status, body=raw, content_type=content_type.split(';', 1)[0],
                                         headers={'Cache-Control': 'no-store'})
                 except Exception:
                     pass
+            if request.path == '/object_info' and '/object_info' not in self.cache._entries:
+                return web.json_response(self.standby_object_info, headers={'Cache-Control': 'no-store'})
             cached = self.cache.get(request.path)
             if cached is None:
                 return Guard.reject('NOT_FOUND', 404)

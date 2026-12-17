@@ -1,4 +1,5 @@
 export const MAX_BODY = 1024 * 1024;
+export const MAX_OBJECT_INFO_BODY = 8 * 1024 * 1024;
 const readPaths = new Set([
   '/features', '/settings', '/users', '/object_info', '/system_stats',
   '/extensions', '/embeddings', '/models', '/queue', '/history',
@@ -39,8 +40,16 @@ export function validateRequest(value) {
   return { method, path: raw + url.search, body };
 }
 
-export function boundedJSON(value) {
+export function responseByteBudget(path) {
+  if (typeof path !== 'string') return MAX_BODY;
+  const raw = path.split('?')[0];
+  const clean = raw.startsWith('/api/') ? raw.slice(4) : raw;
+  if (clean === '/object_info' || /^\/object_info\/[A-Za-z0-9_.-]{1,96}$/.test(clean)) return MAX_OBJECT_INFO_BODY;
+  return MAX_BODY;
+}
+
+export function boundedJSON(value, maxBytes = MAX_BODY) {
   const text = JSON.stringify(value);
-  if (typeof text !== 'string' || new TextEncoder().encode(text).byteLength > MAX_BODY) throw Error('MESSAGE_TOO_LARGE');
+  if (typeof text !== 'string' || new TextEncoder().encode(text).byteLength > maxBytes) throw Error('MESSAGE_TOO_LARGE');
   return value;
 }

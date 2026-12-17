@@ -10,9 +10,104 @@ from .task_store import TaskError
 
 EMPTY_GRAPH = dict(last_node_id=0, last_link_id=0, nodes=[], links=[], groups=[], config={}, extra={}, version=0.4)
 MAX_DOCUMENT = 1 << 20
+MAX_OBJECT_INFO_BYTES = 8 << 20
 LEASE_SECONDS = 120
 DEFAULT_SETTINGS = {'Comfy.UseNewMenu': 'Top', 'Comfy.TutorialCompleted': True, 'Comfy.Locale': 'zh',
                     'Comfy.DevMode': False}
+
+
+def _prompt_to_litegraph(prompt):
+    if not isinstance(prompt, dict) or not prompt or len(prompt) > 512:
+        return None
+    ordered_ids = sorted(prompt.keys(), key=lambda k: (0, int(k)) if str(k).isdigit() else (1, str(k)))
+    id_map = {}
+    next_auto = max([int(k) for k in ordered_ids if str(k).isdigit()] or [0]) + 1
+    for raw_id in ordered_ids:
+        if str(raw_id).isdigit() and int(raw_id) > 0:
+            id_map[str(raw_id)] = int(raw_id)
+        else:
+            id_map[str(raw_id)] = next_auto
+            next_auto += 1
+    links = []
+    out_slots = {nid: {} for nid in id_map.values()}
+    in_slots = {nid: [] for nid in id_map.values()}
+    widgets = {nid: [] for nid in id_map.values()}
+    link_id = 0
+    for raw_id in ordered_ids:
+        spec = prompt.get(raw_id)
+        if not isinstance(spec, dict) or not isinstance(spec.get('class_type'), str):
+            return None
+        dst_nid = id_map[str(raw_id)]
+        raw_inputs = spec.get('inputs')
+        if not isinstance(raw_inputs, dict):
+            continue
+        for in_name, val in raw_inputs.items():
+            if (isinstance(val, list) and len(val) == 2 and str(val[0]) in id_map
+                    and type(val[1]) is int and val[1] >= 0):
+                src_nid = id_map[str(val[0])]
+                src_slot = val[1]
+                link_id += 1
+                in_idx = len(in_slots[dst_nid])
+                in_slots[dst_nid].append({'name': str(in_name), 'type': '*', 'link': link_id})
+                out_slots[src_nid].setdefault(src_slot, []).append(link_id)
+                links.append([link_id, src_nid, src_slot, dst_nid, in_idx, '*'])
+            else:
+                widgets[dst_nid].append(val)
+    nodes = []
+    for idx, raw_id in enumerate(ordered_ids):
+        spec = prompt[raw_id]
+        nid = id_map[str(raw_id)]
+        col, row_idx = idx % 4, idx // 4
+        max_slot = max(out_slots[nid].keys(), default=-1)
+        outputs = [
+            {'name': f'OUT_{s}', 'type': '*', 'links': out_slots[nid].get(s, []), 'slot_index': s}
+            for s in range(max_slot + 1)
+        ]
+        nodes.append({
+            'id': nid,
+            'type': spec['class_type'],
+            'pos': [100 + col * 360, 100 + row_idx * 240],
+            'size': [315, 160],
+            'flags': {},
+            'order': idx,
+            'mode': 0,
+            'inputs': in_slots[nid],
+            'outputs': outputs,
+            'properties': {'Node name for S&R': spec['class_type']},
+            'widgets_values': widgets[nid],
+        })
+    return {
+        'last_node_id': max(id_map.values(), default=0),
+        'last_link_id': link_id,
+        'nodes': nodes,
+        'links': links,
+        'groups': [],
+        'config': {},
+        'extra': {},
+        'version': 0.4,
+    }
+
+
+def _snapshot_to_graph_document(snapshot_raw):
+    try:
+        snap = json.loads(snapshot_raw) if isinstance(snapshot_raw, str) else snapshot_raw
+    except Exception:
+        return None
+    if not isinstance(snap, dict):
+        return None
+    wf = snap.get('workflow')
+    if isinstance(wf, dict) and isinstance(wf.get('nodes'), list) and isinstance(wf.get('links'), list) and wf.get('nodes'):
+        try:
+            return graph_document(wf)
+        except Error:
+            pass
+    synthesized = _prompt_to_litegraph(snap.get('prompt'))
+    if synthesized is not None:
+        try:
+            return graph_document(synthesized)
+        except Error:
+            pass
+    return None
 
 
 def identifier(value):
@@ -64,7 +159,10 @@ class Editor:
         now = self.clock()
         with self.app.store.transaction() as db:
             self.check_admission(db, principal)
-            if db.execute('SELECT 1 FROM tasks WHERE instance_id=? LIMIT 1', (self.app.instance_id,)).fetchone():
+            if db.execute(
+                "SELECT 1 FROM tasks WHERE instance_id=? AND state NOT IN ('succeeded','failed','cancelled') LIMIT 1",
+                (self.app.instance_id,),
+            ).fetchone():
                 raise Error('EDITOR_TASK_CONTEXT_REQUIRED', 409)
             if db.execute('SELECT 1 FROM edit_sessions WHERE instance_id=? AND closed=0 AND expires>? LIMIT 1', (self.app.instance_id, now)).fetchone():
                 raise Error('EDITOR_IN_USE', 409)
@@ -76,12 +174,28 @@ class Editor:
                 if row['boot_id'] == boot and row['expires'] > now and row['last_seen'] <= now:
                     if row['client_id'] != client_id:
                         raise Error('EDITOR_IN_USE', 409)
-                    return self.public(row)
+            if version == 0 and graph == self.initial_graph:
+                backfilled = self._latest_completed_task_graph(db, principal)
+                if backfilled is not None:
+                    graph = backfilled
             sid = str(uuid.uuid4())
             db.execute('INSERT OR REPLACE INTO base_editor VALUES (?,?,?,?,?,?,?,?,?,?)',
                        (self.app.instance_id, principal.organization_id, principal.user_id, client_id, sid, boot,
                         now + LEASE_SECONDS, now, version, graph))
             return self.public(db.execute('SELECT * FROM base_editor WHERE instance_id=?', (self.app.instance_id,)).fetchone())
+
+    def _latest_completed_task_graph(self, db, principal):
+        task_row = db.execute(
+            '''SELECT snapshot FROM tasks
+                WHERE instance_id=? AND organization_id=? AND owner_id=?
+                  AND state IN ('succeeded','failed','cancelled')
+                ORDER BY (state='succeeded') DESC, created_ns DESC
+                LIMIT 1''',
+            (self.app.instance_id, principal.organization_id, principal.user_id),
+        ).fetchone()
+        if not task_row:
+            return None
+        return _snapshot_to_graph_document(task_row['snapshot'])
 
     @staticmethod
     def public(row):
@@ -188,9 +302,16 @@ class Editor:
                 if key in native_query and (not native_query[key].isdigit() or not (0 if key == 'offset' else 1) <= int(native_query[key]) <= maximum):
                     raise Error('INVALID_EDITOR_REQUEST')
         try:
-            result = self.native.client.request('GET', native_path, headers={
-                'Authorization': 'Bearer ' + self.native.token, 'X-VF-Boot-Id': row['boot_id'], 'X-VF-Editor': '1'},
-                object_only=False, query=native_query, not_found=True)
+            req_kwargs = dict(
+                headers={'Authorization': 'Bearer ' + self.native.token, 'X-VF-Boot-Id': row['boot_id'], 'X-VF-Editor': '1'},
+                object_only=False, query=native_query, not_found=True,
+            )
+            if native_path == '/object_info' or native_path.startswith('/object_info/'):
+                req_kwargs['max_bytes'] = MAX_OBJECT_INFO_BYTES
+            result = self.native.client.request('GET', native_path, **req_kwargs)
+        except TypeError:
+            req_kwargs.pop('max_bytes', None)
+            result = self.native.client.request('GET', native_path, **req_kwargs)
         except Error as error:
             if error.status == 404:
                 return self.response({'code': 'NOT_FOUND'}, 404)

@@ -1,4 +1,4 @@
-import { boundedJSON, validateRequest } from './bridge-policy.mjs';
+import { boundedJSON, responseByteBudget, validateRequest } from './bridge-policy.mjs';
 
 export function attachHostBridge(frame, { request, subscribe, initialWorkflow = null, onEvent = () => {}, onRejected = () => {}, epoch = crypto.randomUUID() }) {
   const channel = new MessageChannel();
@@ -7,7 +7,7 @@ export function attachHostBridge(frame, { request, subscribe, initialWorkflow = 
   let unsubscribe = null;
   const controllers = new Map();
   const commands = new Map();
-  const send = value => { if (active) channel.port1.postMessage(boundedJSON({ ...value, epoch })); };
+  const send = (value, maxBytes) => { if (active) channel.port1.postMessage(boundedJSON({ ...value, epoch }, maxBytes)); };
   channel.port1.onmessage = async ({ data }) => {
     if (!active || !data || data.epoch !== epoch) return;
     try { boundedJSON(data); } catch { return; }
@@ -38,7 +38,7 @@ export function attachHostBridge(frame, { request, subscribe, initialWorkflow = 
       const allowed = validateRequest(data.request);
       const response = await request(allowed, controller.signal);
       if (!response || !Number.isInteger(response.status) || response.status < 200 || response.status > 599 || typeof response.body !== 'string') throw Error('INVALID_RESPONSE');
-      send({ kind: 'response', id: data.id, status: response.status, body: response.body });
+      send({ kind: 'response', id: data.id, status: response.status, body: response.body }, responseByteBudget(allowed.path));
     } catch {
       onRejected({ method: data.request?.method, path: typeof data.request?.path === 'string' ? data.request.path.split('?')[0] : null });
       send({ kind: 'response', id: data.id, status: 403, body: '{"error":"BRIDGE_REQUEST_REJECTED"}' });
