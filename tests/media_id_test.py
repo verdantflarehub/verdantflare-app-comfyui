@@ -2,6 +2,8 @@ import hashlib
 import io
 import json
 import urllib.error
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock
 
 import pytest
@@ -65,3 +67,55 @@ def test_fixed_media_rechecks_scope_and_bytes(monkeypatch):
             read(version, bad)
     with pytest.raises(Error, match='FORBIDDEN'):
         read(version, urllib.error.HTTPError(download.full_url, 403, 'revoked', {}, None))
+
+
+def test_original_key_survives_lost_commit_and_restart(monkeypatch, request):
+    directory = TemporaryDirectory()
+    request.addfinalizer(directory.cleanup)
+    path = Path(directory.name) / 'index.sqlite'
+    actor = Principal(request_id(), request_id())
+    args = dict(principal=actor, project_id=request_id(), data=b'image', mime_type='image/png',
+                filename='out_9_00001_' + 'x' * 130 + 'a.png', task_id=request_id(), node_id='9')
+    writes, originals, puts = [], {}, []
+
+    def handle(req, timeout):
+        if req.full_url.endswith('/generation-originals'):
+            body = json.loads(req.data)
+            writes.append(body)
+            slot = body['output_id']
+            if slot not in originals:
+                originals[slot] = dict(upload_id=request_id(), artifact_id=request_id(),
+                                       version_id=request_id(), state='prepared')
+            result = originals[slot]
+        elif req.get_method() == 'PUT':
+            puts.append(req.data)
+            result = {}
+        else:
+            entry = originals[writes[-1]['output_id']]
+            entry['state'] = 'committed'
+            if len(writes) <= 2:
+                raise ConnectionResetError()
+            result = dict(writes[-1]['upload'], organization_id=actor.organization_id, store_id=store,
+                          artifact_id=entry['artifact_id'], version_id=entry['version_id'])
+        return response(json.dumps(result).encode(), 'application/json')
+
+    store = request_id()
+    monkeypatch.setattr(StudioArtifactClient, '_build_opener', lambda self: Mock(open=handle))
+
+    def publish(**updates):
+        client = StudioArtifactClient('http://localhost', 'test', db_path=path)
+        return client.upload_artifact(**{**args, **updates})
+
+    with pytest.raises(Error, match='ARTIFACT_UPLOAD_FAILED'):
+        publish()
+    first = publish()
+    assert publish() == first
+    assert first['media_id'] == 'vfa1_' + first['version_id']
+    assert len(writes) == 4 and all(w == writes[0] for w in writes)
+    with pytest.raises(Error, match='ARTIFACT_OUTPUT_CONFLICT'):
+        publish(data=b'changed')
+    assert len(writes) == 4 and puts == [args['data']]
+    second = publish(filename=args['filename'][:-5] + 'b.png')
+    third = publish(node_id='10')
+    assert len({v['media_id'] for v in (first, second, third)}) == 3
+    assert len(puts) == len(originals) == 3

@@ -1070,6 +1070,11 @@ def collect_task_output_files(
                 except OSError:
                     pass
 
+        # Only declared output nodes may publish. Legacy fixed graphs use output_*.
+        if expected_node_ids is not None and (not m_node or node_id not in expected_node_ids):
+            continue
+        if re.search(r'(?:^|[_.-])(?:preview|temp|tmp)(?:[_.-]|$)', fname, re.IGNORECASE):
+            continue
         media_info = parse_media_header(raw)
         collected.append({
             'node_id': node_id,

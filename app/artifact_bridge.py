@@ -875,6 +875,11 @@ def collect_task_output_files(
                 except OSError:
                     pass
 
+        # Only declared output nodes may publish. Legacy fixed graphs use output_*.
+        if expected_node_ids is not None and (not m_node or node_id not in expected_node_ids):
+            continue
+        if re.search(r'(?:^|[_.-])(?:preview|temp|tmp)(?:[_.-]|$)', fname, re.IGNORECASE):
+            continue
         media_info = parse_media_header(raw)
         collected.append({
             'node_id': node_id,
@@ -1389,6 +1394,33 @@ class StudioArtifactClient:
                        )'''
                 )
 
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS artifact_output_writes (
+                        organization_id TEXT NOT NULL, project_id TEXT NOT NULL,
+                        task_id TEXT NOT NULL, output_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL, sha256 TEXT NOT NULL, mime TEXT NOT NULL,
+                        write_id TEXT NOT NULL UNIQUE,
+                        PRIMARY KEY (organization_id, project_id, task_id, output_id)
+                    )"""
+                )
+
+    def _output_write(self, principal, project_id, task_id, output_id, digest, mime):
+        if not self.db_path:
+            raise Error('ARTIFACT_STORE_UNAVAILABLE', 503)
+        key = (principal.organization_id, project_id, task_id, output_id)
+        facts = (principal.user_id, digest, mime)
+        with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("""INSERT INTO artifact_output_writes VALUES (?,?,?,?,?,?,?,?)
+                            ON CONFLICT(organization_id, project_id, task_id, output_id) DO NOTHING""",
+                         (*key, *facts, request_id()))
+            row = conn.execute("""SELECT user_id, sha256, mime, write_id FROM artifact_output_writes
+                                  WHERE organization_id=? AND project_id=? AND task_id=? AND output_id=?""",
+                               key).fetchone()
+            if row[:3] != facts:
+                raise Error('ARTIFACT_OUTPUT_CONFLICT', 409)
+            return row[3]
+
     def _remember_ref(
         self,
         organization_id: str,
@@ -1686,93 +1718,65 @@ class StudioArtifactClient:
     ) -> dict:
         raw = bytes(data)
         digest = hashlib.sha256(raw).hexdigest()
+        clean_mime = mime_type.split(';')[0].strip()
+        # Keep the full slot identity even for long, identical filename prefixes.
+        slot = json.dumps([node_id, filename], separators=(',', ':')).encode()
+        output_id = 'node-' + hashlib.sha256(slot).hexdigest()
+        write_id = self._output_write(principal, project_id, task_id, output_id, digest, clean_mime)
+        source = dict(kind='task_output', project_id=project_id, service_id='comfyui', run_id=task_id)
+        if valid_id(task_id):
+            source['task_id'] = task_id
+        upload = dict(write_id=write_id, source=source, sha256=digest, size=len(raw), mime=clean_mime)
+        body = json.dumps(dict(upload=upload, output_id=output_id)).encode()
         opener = self._build_opener()
-        clean_mime = mime_type.split(';')[0].strip() or 'application/octet-stream'
-        source_obj: dict[str, str] = {
-            'kind': 'task_output',
-            'project_id': project_id,
-            'service_id': 'comfyui',
-            'run_id': f'{task_id}:{node_id}:{filename}'[:120],
-        }
-        try:
-            parsed_tid = uuid.UUID(str(task_id))
-            if str(parsed_tid) == str(task_id):
-                source_obj['task_id'] = str(task_id)
-        except Exception:
-            pass
-        prep_body = json.dumps({
-            'write_id': request_id(),
-            'source': source_obj,
-            'sha256': digest,
-            'size': len(raw),
-            'mime': clean_mime,
-        }).encode('utf-8')
-        prep_req = urllib.request.Request(
-            f'{self.base_url}/v2/artifacts/uploads',
-            data=prep_body,
-            method='POST',
-            headers=self._headers(principal, 'application/json'),
-        )
-        store_id = ''
-        try:
-            with opener.open(prep_req, timeout=self.timeout) as resp:
-                prep = json.loads(resp.read(16384).decode('utf-8'))
-            upload_id = prep['upload_id']
-            artifact_id = prep.get('artifact_id', '')
-            version_id = prep.get('version_id', '')
-            is_v2_native = bool(prep.get('content_path'))
 
-            if str(prep.get('state') or 'prepared') == 'prepared':
-                put_req = urllib.request.Request(
-                    f'{self.base_url}/v2/artifacts/uploads/{upload_id}/content',
-                    data=raw,
-                    method='PUT',
-                    headers={
-                        **self._headers(principal, clean_mime if is_v2_native else 'application/octet-stream'),
-                        'Content-Length': str(len(raw)),
-                    },
-                )
-                with opener.open(put_req, timeout=self.timeout) as resp:
-                    resp.read(16384)
+        def send(path, data, mime=None, method='POST'):
+            headers = self._headers(principal, mime)
+            headers['X-Request-Id'] = request_id()
+            req = urllib.request.Request(f'{self.base_url}/v2/artifacts/{path}', data=data,
+                                         method=method, headers=headers)
+            with opener.open(req, timeout=self.timeout) as resp:
+                result = resp.read(65537)
+                if len(result) > 65536:
+                    raise Error('ARTIFACT_UPLOAD_FAILED', 502)
+                return json.loads(result) if method == 'POST' else None
 
-            if is_v2_native:
-                commit_req = urllib.request.Request(
-                    f'{self.base_url}/v2/artifacts/uploads/{upload_id}/commit',
-                    data=b'',
-                    method='POST',
-                    headers=self._headers(principal, None),
-                )
-            else:
-                commit_body = json.dumps({'sha256': digest, 'size_bytes': len(raw)}).encode('utf-8')
-                commit_req = urllib.request.Request(
-                    f'{self.base_url}/v2/artifacts/uploads/{upload_id}/commit',
-                    data=commit_body,
-                    method='POST',
-                    headers=self._headers(principal, 'application/json'),
-                )
-            with opener.open(commit_req, timeout=self.timeout) as resp:
-                committed = json.loads(resp.read(16384).decode('utf-8') or '{}')
-                store_id = str(committed.get('store_id') or prep.get('store_id') or '')
-                artifact_id = str(committed.get('artifact_id') or artifact_id)
-                version_id = str(committed.get('version_id') or version_id)
-        except urllib.error.HTTPError as exc:
-            if exc.code == 403:
-                raise Error('FORBIDDEN', 403) from exc
-            raise Error('ARTIFACT_UPLOAD_FAILED', 502) from exc
-        except (urllib.error.URLError, KeyError, ValueError) as exc:
-            raise Error('ARTIFACT_UPLOAD_FAILED', 502) from exc
+        for attempt in range(2):
+            try:
+                prep = send('generation-originals', body, 'application/json')
+                if (not isinstance(prep, dict)
+                        or not all(valid_id(prep.get(k)) for k in ('upload_id', 'artifact_id', 'version_id'))
+                        or prep.get('state') not in ('prepared', 'uploaded', 'committed')):
+                    raise Error('ARTIFACT_UPLOAD_FAILED', 502)
+                path = 'uploads/' + prep['upload_id']
+                if prep['state'] == 'prepared':
+                    send(path + '/content', raw, clean_mime, 'PUT')
+                committed = send(path + '/commit', b'')
+                break
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                if exc.code in (401, 403):
+                    raise Error('FORBIDDEN', 403) from exc
+                if exc.code == 409:
+                    raise Error('ARTIFACT_OUTPUT_CONFLICT', 409) from exc
+                if attempt or exc.code < 500:
+                    raise Error('ARTIFACT_UPLOAD_FAILED', 502) from exc
+            except (OSError, http.client.HTTPException, ValueError) as exc:
+                if attempt:
+                    raise Error('ARTIFACT_UPLOAD_FAILED', 502) from exc
 
-        if store_id and artifact_id and version_id:
-            self._remember_ref(
-                principal.organization_id,
-                [artifact_id, version_id],
-                store_id=store_id,
-                artifact_id=artifact_id,
-                version_id=version_id,
-                project_id=project_id,
-            )
+        expected = dict(artifact_id=prep['artifact_id'], version_id=prep['version_id'],
+                        organization_id=principal.organization_id, source=source,
+                        sha256=digest, size=len(raw), mime=clean_mime)
+        if (not isinstance(committed, dict) or not valid_id(committed.get('store_id'))
+                or any(committed.get(k) != v for k, v in expected.items())):
+            raise Error('ARTIFACT_UPLOAD_FAILED', 502)
+        store_id, artifact_id, version_id = committed['store_id'], prep['artifact_id'], prep['version_id']
+        self._remember_ref(principal.organization_id, [artifact_id, version_id], store_id=store_id,
+                           artifact_id=artifact_id, version_id=version_id, project_id=project_id)
 
         out = {
+            'media_id': 'vfa1_' + version_id,
             'artifact_id': artifact_id,
             'version_id': version_id,
             'node_id': node_id,

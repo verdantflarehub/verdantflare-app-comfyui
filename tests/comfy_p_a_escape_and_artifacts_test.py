@@ -595,13 +595,16 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         import asyncio
         from types import SimpleNamespace
         from app.task_store import TaskStore
-        from worker.supervisor import Supervisor
+        from worker.supervisor import MetadataCache, Supervisor
 
         # Part A: Supervisor._handle_scrub_task_workspace returns 503 SCRUB_FAILED when inner /history delete fails
         sup = Supervisor.__new__(Supervisor)
         sup.instance_id = str(uuid.uuid4())
         sup.boot_id = str(uuid.uuid4())
         sup.workspace_root = self.workspace
+        sup.standby_object_info = {}
+        sup.models_mount_root = self.workspace / 'mounted_models'
+        sup.cache = MetadataCache(self.workspace / 'user/vf_metadata_cache.json')
         sup.lock = asyncio.Lock()
         sup.history_cache = {}
         sup.prompt_contexts = {}
@@ -700,7 +703,7 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         from unittest import mock
         import app.artifact_bridge as ab_mod
         from app.task_store import TaskError, TaskStore
-        from worker.supervisor import Supervisor
+        from worker.supervisor import MetadataCache, Supervisor
         import worker.workspace_io as wio_mod
 
         # 1. CL-L03: MP4 missing stts (stsz-only) or missing stsz (stts-only) must reject UNPROVABLE_MP4_FRAME_COUNT!
@@ -967,6 +970,9 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         sup.instance_id = str(uuid.uuid4())
         sup.boot_id = str(uuid.uuid4())
         sup.workspace_root = self.workspace
+        sup.standby_object_info = {}
+        sup.models_mount_root = self.workspace / 'mounted_models'
+        sup.cache = MetadataCache(self.workspace / 'user/vf_metadata_cache.json')
         sup.lock = asyncio.Lock()
         sup.history_cache = {}
         sup.prompt_contexts = {}
@@ -1219,12 +1225,15 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         """R3-M02: `_handle_scrub_task_workspace` fails closed on `{}` / missing keys / non-dict `/queue` and `/history/{pid}`."""
         import asyncio
         from types import SimpleNamespace
-        from worker.supervisor import Supervisor
+        from worker.supervisor import MetadataCache, Supervisor
 
         sup = Supervisor.__new__(Supervisor)
         sup.instance_id = str(uuid.uuid4())
         sup.boot_id = str(uuid.uuid4())
         sup.workspace_root = self.workspace
+        sup.standby_object_info = {}
+        sup.models_mount_root = self.workspace / 'mounted_models'
+        sup.cache = MetadataCache(self.workspace / 'user/vf_metadata_cache.json')
         sup.lock = asyncio.Lock()
         sup.history_cache = {}
         sup.prompt_contexts = {}
@@ -1375,6 +1384,20 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         self.assertEqual(prow_b['quarantined'], 1)
         self.assertEqual(prow_b['dirty_task_id'], t3['id'])
 
+    def test_only_declared_final_outputs_are_collected(self):
+        from worker.workspace_io import collect_task_output_files as worker_collect
+
+        from app.protocol import request_id
+        tid = request_id()
+        root = self.workspace / 'outputs' / 'vf' / tid
+        root.mkdir(parents=True)
+        for name in ('out_9_001_.png', 'out_8_001_.png', 'out_9_002_preview.png',
+                     'output_00001_.png', 'out_9_003_.png'):
+            (root / name).write_bytes(make_png_bytes(8, 8))
+        for collect in (collect_task_output_files, worker_collect):
+            items = collect(self.workspace, task_id=tid, expected_node_ids=['9'])
+            self.assertEqual([i['filename'] for i in items], ['out_9_001_.png', 'out_9_003_.png'])
+
     def test_station_artifact_v2_strict_wire_and_model_cache_query(self):
         import hashlib
         import http.server
@@ -1414,8 +1437,11 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
                     body = json.loads(raw.decode('utf-8'))
                     assert body.get('require_write') is True
                     return self._json(200, {'project_id': body['project_id'], 'revision_id': request_id()})
-                if u.path == '/v2/artifacts/uploads':
+                if u.path in ('/v2/artifacts/uploads', '/v2/artifacts/generation-originals'):
                     body = json.loads(raw.decode('utf-8'))
+                    if u.path.endswith('/generation-originals'):
+                        assert body['output_id'].startswith('node-')
+                        body = body['upload']
                     if set(body.keys()) - {'write_id', 'artifact_id', 'source', 'sha256', 'size', 'mime'}:
                         return self._json(400, {'code': 'INVALID_ARGUMENT', 'message': 'unknown field', 'request_id': rid})
                     up_id = request_id()
