@@ -8,7 +8,7 @@ import secrets
 from jsonschema import Draft202012Validator
 
 from .diagnostics import D4A_STATIC_NODE_CATALOG
-from .protocol import Error
+from .protocol import Error, valid_media_id
 from .task_store import canonical
 
 MAX_SAFE_SEED = 9007199254740991  # 2^53 - 1 (IEEE-754 MAX_SAFE_INTEGER)
@@ -1654,7 +1654,7 @@ def validate_and_resolve_invocation_inputs(
 
         val = caller_inputs[pname]
         if ptype in ('artifact_image', 'artifact_mask', 'artifact_video'):
-            if not isinstance(val, str) or not re.fullmatch(
+            if not isinstance(val, str) or not valid_media_id(val) and not re.fullmatch(
                 r'^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z', val
             ):
                 raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_ARTIFACT_ID', 'name': pname})

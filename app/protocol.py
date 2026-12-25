@@ -29,6 +29,10 @@ def valid_id(value):
     return isinstance(value, str) and bool(UUID7.fullmatch(value))
 
 
+def valid_media_id(value):
+    return isinstance(value, str) and value.startswith('vfa1_') and valid_id(value[5:])
+
+
 def request_id():
     return str(uuid.UUID(int=(int(time.time() * 1000) << 80) | (7 << 76) |
                          (secrets.randbits(12) << 64) | (2 << 62) | secrets.randbits(62)))

@@ -8,6 +8,7 @@ import ctypes
 from copy import deepcopy
 import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from .protocol import Error, request_id, valid_id
+from .protocol import Error, request_id, valid_id, valid_media_id
 
 SAFE_TASK_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z')
 SAFE_INPUT_FILENAME_RE = re.compile(r'^in_[0-9]{1,3}_[0-9a-f]{12,16}\.(?:png|jpg|webp|mp4|webm)\Z')
@@ -1339,6 +1340,11 @@ class InMemoryArtifactStore:
         }
 
 
+class _RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class StudioArtifactClient:
     """Production HTTP bridge to Studio /v2/artifacts with project-scoped authorization headers."""
 
@@ -1445,7 +1451,7 @@ class StudioArtifactClient:
         return None
 
     def _build_opener(self) -> urllib.request.OpenerDirector:
-        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({}), _RejectRedirect()]
         if self.base_url.startswith('https://') and (self.ca_file or self.ca_pem):
             ssl_ctx = ssl.create_default_context(cafile=self.ca_file if self.ca_file else None)
             if self.ca_pem:
@@ -1495,7 +1501,60 @@ class StudioArtifactClient:
                 'data': raw,
             }
 
+    def _read_media(self, principal, project_id, media_id):
+        if not all(valid_id(v) for v in (principal.organization_id, principal.user_id, project_id)):
+            raise Error('FORBIDDEN', 403)
+        opener = self._build_opener()
+
+        def fetch(path, limit, body=None):
+            headers = self._headers(principal, 'application/json' if body else None)
+            headers.update({'X-Project-Id': project_id, 'X-Request-Id': request_id(),
+                            'Accept-Encoding': 'identity'})
+            req = urllib.request.Request(f'{self.base_url}/v2/artifacts/media/{path}',
+                                         data=body, headers=headers)
+            with opener.open(req, timeout=self.timeout) as resp:
+                if resp.status != 200 or resp.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+                    raise Error('ARTIFACT_UNAVAILABLE', 502)
+                raw = resp.read(limit + 1)
+                if len(raw) > limit:
+                    raise Error('ARTIFACT_UNAVAILABLE', 502)
+                return raw, resp.headers.get('Content-Type', '').split(';')[0].strip()
+
+        try:
+            body = json.dumps({'artifact_id': media_id, 'project_id': project_id}).encode()
+            ver = json.loads(fetch('resolve', 65536, body)[0])
+            if not isinstance(ver, dict):
+                raise Error('ARTIFACT_UNAVAILABLE', 502)
+            source = ver.get('source')
+            if (ver.get('organization_id') != principal.organization_id
+                    or not isinstance(source, dict) or source.get('project_id') != project_id):
+                raise Error('FORBIDDEN', 403)
+            size, mime, digest = ver.get('size'), ver.get('mime'), ver.get('sha256')
+            if (not all(valid_id(ver.get(k)) for k in ('store_id', 'artifact_id', 'version_id'))
+                    or ver['version_id'] != media_id[5:]
+                    or type(size) is not int or not 0 < size <= (256 << 20)
+                    or mime not in ('image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm')
+                    or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
+                raise Error('ARTIFACT_UNAVAILABLE', 502)
+            data, actual_mime = fetch(f'{media_id}/content', size)
+            if len(data) != size or actual_mime != mime or hashlib.sha256(data).hexdigest() != digest:
+                raise Error('ARTIFACT_UNAVAILABLE', 502)
+            return {'artifact_id': media_id, 'organization_id': principal.organization_id,
+                    'project_id': project_id, 'mime_type': mime, 'size_bytes': size,
+                    'sha256': digest, 'data': data}
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code in (401, 403):
+                raise Error('FORBIDDEN', 403) from exc
+            if exc.code == 404:
+                raise Error('ARTIFACT_NOT_FOUND', 404) from exc
+            raise Error('ARTIFACT_UNAVAILABLE', 502) from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            raise Error('ARTIFACT_UNAVAILABLE', 502) from exc
+
     def read_artifact(self, principal, project_id: str, artifact_id: str) -> dict:
+        if valid_media_id(artifact_id):
+            return self._read_media(principal, project_id, artifact_id)
         if not isinstance(artifact_id, str) or not ARTIFACT_UUID_RE.fullmatch(artifact_id):
             raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_ARTIFACT_ID'})
         opener = self._build_opener()
