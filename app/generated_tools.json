@@ -1,6 +1,6 @@
 {
   "generated_from": "verdantflare-design/docs/design/app/comfyui/mcp-tools.v1.json",
-  "source_sha256": "a1e6e1e6d0b71cce920f157d5311a698263deb4b83bdb83e1774d736f34219ba",
+  "source_sha256": "c63b0bad69b198a72a00ba213c814b9dd0a263f9eea8713add8d512d31b3575f",
   "contract_version": "comfyui-v1",
   "status": "draft-pending-cp1",
   "tools": [
@@ -145,7 +145,7 @@
                     },
                     "artifact_id": {
                       "type": "string",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                      "pattern": "^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
                     }
                   }
                 }
@@ -310,7 +310,7 @@
                     },
                     "artifact_id": {
                       "type": "string",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                      "pattern": "^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
                     }
                   }
                 }
@@ -658,7 +658,7 @@
                     },
                     "artifact_id": {
                       "type": "string",
-                      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+                      "pattern": "^vfa1_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
                     }
                   }
                 }

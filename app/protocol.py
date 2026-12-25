@@ -33,6 +33,55 @@ def valid_media_id(value):
     return isinstance(value, str) and value.startswith('vfa1_') and valid_id(value[5:])
 
 
+_MEDIA_TRANSPORT_KEYS = frozenset({
+    'base64', 'bytes', 'blob', 'binary', 'chunk', 'chunks', 'uploadid', 'downloadpath',
+    'contentref', 'sourcecontentref', 'storeid', 'versionid', 'filepath', 'localpath',
+    'imagepath', 'videopath', 'maskpath', 'audiopath', 'contentpath', 'filedata',
+    'mediabytes', 'imagebytes', 'videobytes', 'contentbytes', 'filebytes', 'chunkdata',
+})
+_MEDIA_LOCATOR = re.compile(
+    r'(?i)(?:[a-z][a-z0-9+.-]{0,20}://|\b(?:file|blob):|data:\s*(?:[^,\s]*[,;]|(?:image|audio|video)/)'
+    r'|(?:[a-z]:[\\/]|\\\\|[\\/])[^"\\/\r\n]{0,255}\.(?:png|jpe?g|webp|gif|mp4|mov|webm|wav|mp3)\b)'
+)
+_MEDIA_BASE64 = re.compile(r'(?:iVBORw0KGgo|/9j/|UklGR|R0lGOD|GkXfow|AAAA[A-Za-z0-9+/]{2}Z0eXB|SUQz)[A-Za-z0-9+/=_-]{8,}')
+
+
+def validate_media_transport(value, depth=0):
+    """Check untyped UI metadata and scalar workflow parameters before persisting them."""
+    if depth > 64:
+        raise Error('INVALID_PARAMETERS', 400)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise Error('INVALID_PARAMETERS', 400)
+            name = re.sub('[^a-z0-9]', '', key.lower())
+            if (name in _MEDIA_TRANSPORT_KEYS or name.endswith(('base64', 'url', 'datauri'))
+                    or name == 'artifactid' and not valid_media_id(item)):
+                raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_MEDIA_TRANSPORT'})
+            validate_media_transport(key, depth + 1)
+            validate_media_transport(item, depth + 1)
+    elif isinstance(value, list):
+        if len(value) >= 64 and all(type(v) is int and 0 <= v <= 255 for v in value):
+            raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_MEDIA_TRANSPORT'})
+        for item in value:
+            validate_media_transport(item, depth + 1)
+    elif isinstance(value, str):
+        text = value.strip()
+        if (_MEDIA_LOCATOR.search(text) or _MEDIA_BASE64.search(''.join(text.split()))
+                or re.fullmatch(r'[A-Za-z0-9+/_-]{256,}={0,2}', text)):
+            raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_MEDIA_TRANSPORT'})
+        if text.startswith(('{', '[')) and text.endswith(('}', ']')):
+            try:
+                nested = json.loads(text)
+            except ValueError:
+                return
+            except RecursionError as exc:
+                raise Error('INVALID_PARAMETERS', 400) from exc
+            validate_media_transport(nested, depth + 1)
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        raise Error('INVALID_PARAMETERS', 400)
+
+
 def request_id():
     return str(uuid.UUID(int=(int(time.time() * 1000) << 80) | (7 << 76) |
                          (secrets.randbits(12) << 64) | (2 << 62) | secrets.randbits(62)))

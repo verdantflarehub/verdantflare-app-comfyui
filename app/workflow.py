@@ -15,8 +15,7 @@ from .api_compiler import (
     strip_ui_nodes_from_prompt,
     validate_d4a_api_prompt,
 )
-from .artifact_bridge import ARTIFACT_UUID_RE
-from .protocol import Error
+from .protocol import Error, valid_media_id, validate_media_transport
 from .task_store import canonical
 
 
@@ -59,6 +58,7 @@ class WorkflowPolicy:
     def _validate_d4a_snapshot(self, snapshot):
         if not isinstance(snapshot, dict) or set(snapshot) != {'workflow', 'prompt', 'dependencies', 'inputs'}:
             raise Error('INVALID_SNAPSHOT')
+        validate_media_transport(snapshot)
         canonical(snapshot)
         if not isinstance(snapshot['workflow'], dict) or not isinstance(snapshot['inputs'], list):
             raise Error('INVALID_SNAPSHOT')
@@ -86,7 +86,7 @@ class WorkflowPolicy:
             aid = item['artifact_id']
             if (not isinstance(nid, str) or nid not in cleaned_prompt
                     or not isinstance(ikey, str)
-                    or not isinstance(aid, str) or not ARTIFACT_UUID_RE.fullmatch(aid)):
+                    or not valid_media_id(aid)):
                 raise Error('INVALID_PARAMETERS', 400)
             if (nid, ikey) in seen_slots:
                 raise Error('INVALID_PARAMETERS', 400, details={'reason': 'DUPLICATE_INPUT_BINDING'})

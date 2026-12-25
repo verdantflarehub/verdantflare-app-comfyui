@@ -10,7 +10,7 @@ import pytest
 
 from app.api_compiler import validate_and_resolve_invocation_inputs
 from app.artifact_bridge import StudioArtifactClient
-from app.protocol import Error, request_id
+from app.protocol import Error, request_id, validate_media_transport
 from app.task_store import Principal
 
 
@@ -21,7 +21,7 @@ def test_fixed_binding(kind):
     media = 'vfa1_' + request_id()
     resolve = validate_and_resolve_invocation_inputs
     assert resolve(spec, {}, {'input': media})['media_bindings'][0]['artifact_id'] == media
-    for bad in (media + ' ', media.upper(), media[:19] + '4' + media[20:], {'artifact_id': media}):
+    for bad in (media[5:], media + ' ', media.upper(), media[:19] + '4' + media[20:], {'artifact_id': media}):
         with pytest.raises(Error):
             resolve(spec, {}, {'input': bad})
 
@@ -119,3 +119,22 @@ def test_original_key_survives_lost_commit_and_restart(monkeypatch, request):
     third = publish(node_id='10')
     assert len({v['media_id'] for v in (first, second, third)}) == 3
     assert len(puts) == len(originals) == 3
+
+
+
+@pytest.mark.parametrize('entry', [
+    {'source_content_ref': {'store_id': request_id()}}, {'artifactId': request_id()},
+    {'imageBase64': 'payload'}, {'chunk_data': [1, 2]}, 'data:image/png;base64,AAAA',
+    'https://example.invalid/image', 'file:///input.png', 'relative/path/photo.JPG',
+    'iVBORw0KGgoAAAANSUhEUgAA', json.dumps({'nested': [{'localPath': 'input.png'}]}),
+    list(range(100)), {'maskUrl': 'hidden'},
+])
+def test_nested_transport_rejected(entry):
+    with pytest.raises(Error):
+        validate_media_transport({'nodes': [{'widgets_values': ['a prompt', entry]}]})
+
+
+def test_legacy_receipt_does_not_leak_into_mcp():
+    from app.server import public_media_result
+    with pytest.raises(Error):
+        public_media_result({'result': [{'artifact_id': request_id(), 'version_id': request_id()}]})

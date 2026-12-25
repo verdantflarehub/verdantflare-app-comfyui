@@ -138,6 +138,40 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def test_interactive_binding_uses_actual_slot_kind_before_dispatch(self):
+        from unittest.mock import Mock
+        from app.execution import ExecutionAdapter
+        from app.protocol import request_id
+        from app.service import _snapshot_media_dims
+
+        app, worker = Mock(), Mock()
+        app.instance_id = request_id()
+        worker.materialize_task_input.return_value = {'relative_path': 'inputs/slot'}
+        for loader, key, kind, data in (
+            ('LoadImage', 'image', 'artifact_image', make_png_bytes(32, 32)),
+            ('LoadImageMask', 'image', 'artifact_mask', make_png_bytes(32, 32)),
+            ('VHS_LoadVideo', 'video', 'artifact_video', make_mp4_bytes(32, 32, 12)),
+        ):
+            fixed = 'vfa1_' + request_id()
+            item = {'node_id': '1', 'input_key': key, 'artifact_id': fixed}
+            snapshot = {'inputs': [item], 'prompt': {'1': {'class_type': loader, 'inputs': {}}}}
+            task = dict(snapshot=snapshot, organization_id=USER_A.organization_id, owner_id=USER_A.user_id,
+                        id=request_id(), project_id=PROJECT_A)
+            app.artifact_store.read_artifact.return_value = {'data': data}
+            dimensions = _snapshot_media_dims(app.artifact_store, USER_A, PROJECT_A, snapshot)
+            self.assertEqual(dimensions[('1', key)]['width'], 32)
+            adapter = ExecutionAdapter(app, worker, 1)
+            adapter._materialize_d4a_inputs(task)
+            self.assertEqual(worker.materialize_task_input.call_args.kwargs['param_type'], kind)
+            worker.materialize_task_input.reset_mock()
+            app.artifact_store.read_artifact.return_value = {
+                'data': make_png_bytes(32, 32) if key == 'video' else make_mp4_bytes(32, 32, 12)}
+            with self.assertRaises(Error):
+                _snapshot_media_dims(app.artifact_store, USER_A, PROJECT_A, snapshot)
+            with self.assertRaises(Error):
+                adapter._materialize_d4a_inputs(task)
+            worker.materialize_task_input.assert_not_called()
+
     def test_pre_lease_media_headers_and_dimension_envelopes(self):
         png_ok = make_png_bytes(1024, 1024)
         info_png = parse_media_header(png_ok, expected_kind='artifact_image')

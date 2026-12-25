@@ -43,7 +43,7 @@ from .diagnostics import (
     sanitize_payload,
 )
 from .editing import Editing
-from .protocol import Error, request_id, valid_id
+from .protocol import Error, request_id, valid_id, valid_media_id, validate_media_transport
 from .task_store import (
     TaskError,
     canonical,
@@ -281,6 +281,36 @@ def _execute_api_describe(store, *, principal, project, arguments, model_cache=N
     }
 
 
+def _snapshot_media_dims(artifact_store, principal, project, snapshot):
+    dimensions = {}
+    for item in snapshot.get('inputs', []):
+        if artifact_store is None:
+            raise Error('ARTIFACT_STORE_UNAVAILABLE', 503)
+        nid, key = item['node_id'], item['input_key']
+        kind = MEDIA_INPUT_SLOTS[snapshot['prompt'][nid]['class_type']][key]
+        art = artifact_store.read_artifact(principal, project, item['artifact_id'])
+        hdr = parse_media_header(art['data'], expected_kind=kind)
+        dimensions[(nid, key)] = {
+            'width': hdr['width'], 'height': hdr['height'], 'frames': hdr.get('frames', 1),
+        }
+    return dimensions
+
+
+def _check_invocation_replay(service, principal, project, response):
+    task = service.store.get(principal, response['task_id'], project, allow_org_member=True)
+    bindings = (task.get('invocation_payload') or {}).get('media_bindings')
+    if not isinstance(bindings, list):
+        raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+    digests = []
+    for binding in bindings:
+        if service.artifact_store is None or not valid_media_id(binding.get('artifact_id')):
+            raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+        art = service.artifact_store.read_artifact(principal, project, binding['artifact_id'])
+        digests.append(f"{binding['param_name']}:{art['sha256']}")
+    if hashlib.sha256(canonical(digests).encode()).hexdigest() != task.get('input_artifacts_sha256'):
+        raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+
+
 def _execute_api_invoke(
     store,
     *,
@@ -491,13 +521,19 @@ def _execute_api_invoke(
         run_prompt = saved_payload.get('compiled_prompt') or compiled_prompt
         run_out_nodes = saved_payload.get('output_node_ids') or list(spec['output_node_ids'])
         run_blobs = materialized_blobs
-        if task['id'] != task_id and isinstance(saved_payload.get('media_bindings'), list):
-            run_blobs = []
-            for meta_b in saved_payload['media_bindings']:
-                art_b = artifact_store.read_artifact(principal, project, meta_b['artifact_id'])
-                run_blobs.append({**meta_b, 'data': art_b['data']})
-
         try:
+            if task['id'] != task_id:
+                # Reuse freshly authorized and envelope-checked bytes with the original paths.
+                saved = saved_payload.get('media_bindings')
+                if (task.get('input_artifacts_sha256') != inputs_sha or not isinstance(saved, list)
+                        or len(saved) != len(materialized_blobs)):
+                    raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+                run_blobs = []
+                for old, fresh in zip(saved, materialized_blobs):
+                    if not isinstance(old, dict) or any(old.get(k) != fresh[k] for k in (
+                            'slot_index', 'param_name', 'param_type', 'artifact_id')):
+                        raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+                    run_blobs.append({**old, 'data': fresh['data']})
             run_res = headless_runner.execute_isolated(
                 principal=principal,
                 project_id=project,
@@ -976,6 +1012,8 @@ class Application:
             operation_id=op_id,
         )
         if began['state'] == 'replayed':
+            if tool_name == 'api.invoke':
+                _check_invocation_replay(self, principal, project_id, began['response'])
             return began['response']
         res_id = began['reservation_id']
         owner_proc = began['owner_process_id']
@@ -1015,6 +1053,8 @@ class Application:
         if not isinstance(arguments, dict):
             raise Error(err_code, 400)
         try:
+            if name in ('workflow.validate', 'workflow.update', 'task.submit', 'api.invoke', 'api.publish'):
+                validate_media_transport(arguments)
             canonical(arguments)
             enforce_strict_json_integers(ALL_VALIDATORS[name].schema, arguments, error_code=err_code)
             if not ALL_VALIDATORS[name].is_valid(arguments):
@@ -1093,7 +1133,9 @@ class Application:
                 self.project_access.check(principal, project, write=True)
 
             if name == 'workflow.validate':
-                return self.policy.validate(arguments['snapshot'])
+                result = self.policy.validate(arguments['snapshot'])
+                _snapshot_media_dims(self.artifact_store, principal, project, arguments['snapshot'])
+                return result
             if name == 'task.submit':
                 self.flush_model_pin_releases()
                 snapshot = deepcopy(arguments['snapshot'])
@@ -1165,41 +1207,10 @@ class Application:
                     allow_org_member=allow_member,
                     fingerprint_override=fp_override,
                 )
+                media_dims = _snapshot_media_dims(self.artifact_store, principal, project, snapshot)
                 if existing_replay is not None:
                     task = existing_replay
                 else:
-                    media_dims: dict[tuple[str, str], dict] = {}
-                    if snapshot.get('inputs'):
-                        if self.artifact_store is None:
-                            raise Error('ARTIFACT_STORE_UNAVAILABLE', 503)
-                        parsed_headers = []
-                        for inp_item in snapshot['inputs']:
-                            if isinstance(inp_item, dict):
-                                art = self.artifact_store.read_artifact(principal, project, inp_item['artifact_id'])
-                                hdr = parse_media_header(art['data'])
-                                media_dims[(str(inp_item['node_id']), str(inp_item['input_key']))] = {
-                                    'width': hdr['width'],
-                                    'height': hdr['height'],
-                                    'frames': hdr.get('frames', 1),
-                                }
-                            else:
-                                art = self.artifact_store.read_artifact(principal, project, inp_item)
-                                parsed_headers.append(parse_media_header(art['data']))
-                        if parsed_headers:
-                            media_nodes = []
-                            for nid in sorted(snapshot['prompt'], key=lambda x: int(x) if str(x).isdigit() else 0):
-                                nd = snapshot['prompt'][nid]
-                                if isinstance(nd, dict) and nd.get('class_type') in MEDIA_INPUT_SLOTS:
-                                    for mkey in MEDIA_INPUT_SLOTS[nd['class_type']]:
-                                        media_nodes.append((str(nid), mkey))
-                            for idx_m, (mnid, mkey) in enumerate(media_nodes):
-                                hdr = parsed_headers[min(idx_m, len(parsed_headers) - 1)]
-                                media_dims[(mnid, mkey)] = {
-                                    'width': hdr['width'],
-                                    'height': hdr['height'],
-                                    'frames': hdr.get('frames', 1),
-                                }
-
                     smoke_meta = None
                     expected_draft_sha = None
                     if is_smoke_submit:
@@ -2224,6 +2235,8 @@ class HeadlessAPIService:
             operation_id=op_id,
         )
         if began['state'] == 'replayed':
+            if tool_name == 'api.invoke':
+                _check_invocation_replay(self, principal, project_id, began['response'])
             return began['response']
         res_id = began['reservation_id']
         owner_proc = began['owner_process_id']
@@ -2253,6 +2266,8 @@ class HeadlessAPIService:
         if not isinstance(arguments, dict):
             raise Error('INVALID_PARAMETERS', 400)
         try:
+            if name == 'api.invoke':
+                validate_media_transport(arguments)
             canonical(arguments)
             enforce_strict_json_integers(VALIDATORS[name].schema, arguments, error_code='INVALID_PARAMETERS')
             if not VALIDATORS[name].is_valid(arguments):

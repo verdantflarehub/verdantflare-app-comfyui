@@ -172,6 +172,13 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
             'dependencies': deepcopy(canvas_fixture['snapshot']['dependencies']),
             'inputs': [{'node_id': '12', 'input_key': 'image', 'artifact_id': ref_art['artifact_id']}],
         }
+        bad_draft = deepcopy(draft_snapshot)
+        bad_draft['workflow']['nodes'][0]['extra_media'] = [{'imageBase64': 'payload'}]
+        status, _ = self._http_call(ALIAS, principal, 'workflow.update', {
+            'project_id': project_id, 'session_id': sid, 'expected_version': 0,
+            'idempotency_key': f'{key_prefix}-upd-001', 'snapshot': bad_draft,
+        })
+        self.assertEqual(status, 400)
         st_upd, upd = self._http_call(ALIAS, principal, 'workflow.update', {
             'project_id': project_id,
             'session_id': sid,
@@ -316,6 +323,14 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
                 'ref_image': art_b['artifact_id'],
             },
         }
+        before = len(self.engine_runs)
+        for overrides in ({'ref_image': art_b['artifact_id'][5:]}, {'prompt': 'data:image/png;base64,AAAA'},
+                          {'prompt': '{"nodes":[{"source_content_ref":{"version_id":"old"}}]}'}):
+            bad = {**invoke_args, 'idempotency_key': 'invalid-media-' + str(len(str(overrides))),
+                   'params': {**invoke_args['params'], **overrides}}
+            rejected, _ = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', bad)
+            self.assertEqual(rejected, 400)
+        self.assertEqual(len(self.engine_runs), before)
         st_inv, inv_1 = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', invoke_args)
         self.assertEqual(st_inv, 200, inv_1)
         self.assertEqual(inv_1['state'], 'succeeded')
@@ -326,12 +341,32 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
         self.assertTrue(0 <= seed_val <= MAX_SAFE_SEED)
         self.assertEqual(len(inv_1['result']), 1)
 
+        payload = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                   'params': {'name': 'task.get', 'arguments': {'project_id': PROJECT_B, 'task_id': inv_1['task_id']}}}
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{self.port}/internal/mcp/{HEADLESS_ALIAS}', data=json.dumps(payload).encode(),
+            headers={'Authorization': f'Bearer {APP_TOKEN}', 'Content-Type': 'application/json',
+                     'X-Organization-Id': ORG, 'X-User-Id': self.member_non_admin.user_id})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            call = json.load(response)['result']
+        self.assertFalse(call['isError'], call)
+        item = json.loads(call['content'][0]['text'])['result'][0]
+        self.assertEqual(item['artifact_id'], inv_1['result'][0]['media_id'])
+        self.assertEqual(set(item), {'artifact_id', 'node_id', 'mime_type', 'size_bytes', 'sha256'})
+
         # Replay with identical 6-tuple returns exact same task_id and resolved_seeds without re-running engine!
         runs_before_replay = len(self.engine_runs)
         st_rep, inv_replay = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', invoke_args)
         self.assertEqual(st_rep, 200)
         self.assertEqual(inv_replay['task_id'], inv_1['task_id'])
         self.assertEqual(inv_replay['resolved_seeds'], inv_1['resolved_seeds'])
+        self.assertEqual(len(self.engine_runs), runs_before_replay)
+
+        from unittest.mock import patch
+        with patch.object(self.artifact_store, 'read_artifact', side_effect=Error('FORBIDDEN', 403)):
+            self.assertEqual(self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', invoke_args)[0], 403)
+        with patch.object(self.artifact_store, 'read_artifact', return_value={'sha256': 'f' * 64}):
+            self.assertEqual(self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', invoke_args)[0], 409)
         self.assertEqual(len(self.engine_runs), runs_before_replay)
 
         # Mutating params under same idempotency_key returns 409 IDEMPOTENCY_CONFLICT

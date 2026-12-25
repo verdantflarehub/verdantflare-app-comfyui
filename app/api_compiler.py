@@ -8,7 +8,7 @@ import secrets
 from jsonschema import Draft202012Validator
 
 from .diagnostics import D4A_STATIC_NODE_CATALOG
-from .protocol import Error, valid_media_id
+from .protocol import Error, valid_media_id, validate_media_transport
 from .task_store import canonical
 
 MAX_SAFE_SEED = 9007199254740991  # 2^53 - 1 (IEEE-754 MAX_SAFE_INTEGER)
@@ -1187,6 +1187,7 @@ def validate_workflow_api_spec(
     object_info: dict | None = None,
 ) -> dict:
     """Validate full semantic & lexical rules of WorkflowAPISpec v1 (§4.2.1–§4.2.3)."""
+    validate_media_transport(spec)
     allowed_spec_keys = {
         'schema_version',
         'endpoint_slug',
@@ -1626,6 +1627,7 @@ def validate_and_resolve_invocation_inputs(
     if not isinstance(caller_inputs, dict) or any(k in FORBIDDEN_DYNAMIC_KEYS for k in caller_inputs):
         raise Error('INVALID_PARAMETERS', 400)
 
+    validate_media_transport(caller_inputs)
     exposed_by_name = {item['name']: item for item in spec['exposed_inputs']}
     unknown = set(caller_inputs) - set(exposed_by_name)
     if unknown:
@@ -1654,9 +1656,7 @@ def validate_and_resolve_invocation_inputs(
 
         val = caller_inputs[pname]
         if ptype in ('artifact_image', 'artifact_mask', 'artifact_video'):
-            if not isinstance(val, str) or not valid_media_id(val) and not re.fullmatch(
-                r'^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z', val
-            ):
+            if not valid_media_id(val):
                 raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_ARTIFACT_ID', 'name': pname})
             media_bindings.append({
                 'slot_index': idx,

@@ -348,6 +348,7 @@ class ExecutionAdapter:
 
     def _materialize_d4a_inputs(self, task):
         from .api_compiler import MEDIA_INPUT_SLOTS, strip_ui_nodes_from_prompt
+        from .artifact_bridge import parse_media_header
         from .task_store import Principal
 
         artifact_store = getattr(self.app, 'artifact_store', None)
@@ -365,8 +366,11 @@ class ExecutionAdapter:
             aid = str(item['artifact_id'])
             node_cls = cleaned.get(nid, {}).get('class_type', '')
             slot_meta = MEDIA_INPUT_SLOTS.get(node_cls, {}).get(ikey)
-            param_type = slot_meta['param_type'] if isinstance(slot_meta, dict) else 'artifact_image'
+            if not slot_meta:
+                raise Error('INVALID_PARAMETERS', 400)
+            param_type = slot_meta
             art = artifact_store.read_artifact(actor, task['project_id'], aid)
+            parse_media_header(art['data'], expected_kind=param_type)
             mat = self.native.materialize_task_input(
                 self.app.instance_id,
                 task_id=task['id'],
@@ -468,7 +472,6 @@ class ExecutionAdapter:
                 if (
                     getattr(self.app.policy, 'model', None) is None
                     and task['snapshot'].get('inputs')
-                    and not task.get('materialized_inputs')
                 ):
                     task = self._materialize_d4a_inputs(task)
                 prompt = self.app.policy.compile(task)

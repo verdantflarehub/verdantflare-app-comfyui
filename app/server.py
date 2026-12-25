@@ -7,7 +7,7 @@ from pathlib import Path
 import socket
 import sqlite3
 
-from .protocol import Error, ProjectAccess, authenticate, decode, encode, token_valid, valid_id
+from .protocol import Error, ProjectAccess, authenticate, decode, encode, token_valid, valid_id, valid_media_id
 from .service import (
     Application,
     CONTRACT,
@@ -21,6 +21,23 @@ from .workflow import WorkflowPolicy
 
 PROTOCOL = '2025-06-18'
 MAX_BODY = (1 << 20) + 4096
+
+
+def public_media_result(value):
+    # The internal app RPC carries producer receipts. The MCP client gets only fixed IDs.
+    if not isinstance(value, dict) or value.get('result') is None:
+        return value
+    if not isinstance(value['result'], list):
+        raise Error('ARTIFACT_RECEIPT_REQUIRED', 502)
+    outputs = []
+    for item in value['result']:
+        if (not isinstance(item, dict) or not valid_media_id(item.get('media_id'))
+                or item['media_id'][5:] != item.get('version_id')):
+            raise Error('ARTIFACT_RECEIPT_REQUIRED', 502)
+        outputs.append({'artifact_id': item['media_id'], **{
+            k: item[k] for k in ('node_id', 'mime_type', 'size_bytes', 'sha256') if k in item
+        }})
+    return {**value, 'result': outputs}
 
 
 class UnconfiguredProjectAccess:
@@ -379,6 +396,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         raise Error('INVALID_ARGUMENT')
                     try:
                         value = svc.call(target_alias, principal, params['name'], params.get('arguments', {}), _transport_authorized=True)
+                        if params['name'] in ('task.submit', 'task.get', 'task.cancel', 'api.invoke'):
+                            value = public_media_result(value)
                         failed = False
                     except Error as exc:
                         value, failed = exc.payload(), True

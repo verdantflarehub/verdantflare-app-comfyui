@@ -1252,13 +1252,13 @@ class InMemoryArtifactStore:
         artifact_id: str | None = None,
         owner_id: str = 'system',
     ) -> dict:
-        aid = artifact_id or str(uuid.uuid4())
-        if not ARTIFACT_UUID_RE.fullmatch(aid):
+        aid = artifact_id or 'vfa1_' + request_id()
+        if not valid_media_id(aid) and not ARTIFACT_UUID_RE.fullmatch(aid):
             raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_ARTIFACT_ID'})
         raw = bytes(data)
         rec = {
             'artifact_id': aid,
-            'version_id': str(uuid.uuid4()),
+            'version_id': aid[5:] if valid_media_id(aid) else str(uuid.uuid4()),
             'organization_id': organization_id,
             'project_id': project_id,
             'owner_id': owner_id,
@@ -1294,7 +1294,7 @@ class InMemoryArtifactStore:
         )
 
     def read_artifact(self, principal, project_id: str, artifact_id: str) -> dict:
-        if not isinstance(artifact_id, str) or not ARTIFACT_UUID_RE.fullmatch(artifact_id):
+        if not valid_media_id(artifact_id) and (not isinstance(artifact_id, str) or not ARTIFACT_UUID_RE.fullmatch(artifact_id)):
             raise Error('INVALID_PARAMETERS', 400, details={'reason': 'INVALID_ARTIFACT_ID'})
         with self._lock:
             rec = self._items.get(artifact_id)
@@ -1316,7 +1316,7 @@ class InMemoryArtifactStore:
         node_id: str,
     ) -> dict:
         aid = str(uuid.uuid4())
-        vid = str(uuid.uuid4())
+        vid = request_id()
         raw = bytes(data)
         rec = {
             'artifact_id': aid,
@@ -1334,7 +1334,9 @@ class InMemoryArtifactStore:
         }
         with self._lock:
             self._items[aid] = rec
+            self._items['vfa1_' + vid] = {**rec, 'artifact_id': 'vfa1_' + vid}
         return {
+            'media_id': 'vfa1_' + vid,
             'artifact_id': aid,
             'version_id': vid,
             'node_id': node_id,
