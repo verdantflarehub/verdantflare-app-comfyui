@@ -1413,7 +1413,7 @@ class StudioArtifactClient:
         facts = (principal.user_id, digest, mime)
         with closing(sqlite3.connect(self.db_path, timeout=10.0)) as conn, conn:
             conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("""INSERT INTO artifact_output_writes VALUES (?,?,?,?,?,?,?,?)
+            inserted = conn.execute("""INSERT INTO artifact_output_writes VALUES (?,?,?,?,?,?,?,?)
                             ON CONFLICT(organization_id, project_id, task_id, output_id) DO NOTHING""",
                          (*key, *facts, request_id()))
             row = conn.execute("""SELECT user_id, sha256, mime, write_id FROM artifact_output_writes
@@ -1421,7 +1421,7 @@ class StudioArtifactClient:
                                key).fetchone()
             if row[:3] != facts:
                 raise Error('ARTIFACT_OUTPUT_CONFLICT', 409)
-            return row[3]
+            return row[3], inserted.rowcount == 1
 
     def _remember_ref(
         self,
@@ -1724,7 +1724,7 @@ class StudioArtifactClient:
         # Keep the full slot identity even for long, identical filename prefixes.
         slot = json.dumps([node_id, filename], separators=(',', ':')).encode()
         output_id = 'node-' + hashlib.sha256(slot).hexdigest()
-        write_id = self._output_write(principal, project_id, task_id, output_id, digest, clean_mime)
+        write_id, first_write = self._output_write(principal, project_id, task_id, output_id, digest, clean_mime)
         source = dict(kind='task_output', project_id=project_id, service_id='comfyui', run_id=task_id)
         if valid_id(task_id):
             source['task_id'] = task_id
@@ -1752,6 +1752,18 @@ class StudioArtifactClient:
                     raise Error('ARTIFACT_UPLOAD_FAILED', 502)
                 path = 'uploads/' + prep['upload_id']
                 if prep['state'] == 'prepared':
+                    # Station stays prepared after PUT. Probe an uncertain transfer before resending.
+                    if attempt or not first_write:
+                        try:
+                            committed = send(path + '/commit', b'')
+                            break
+                        except urllib.error.HTTPError as probe:
+                            if probe.code != 409:
+                                raise
+                            with probe:
+                                reason = json.loads(probe.read(16384))
+                            if not isinstance(reason, dict) or reason.get('code') != 'CONTENT_NOT_READY':
+                                raise Error('ARTIFACT_OUTPUT_CONFLICT', 409) from probe
                     send(path + '/content', raw, clean_mime, 'PUT')
                 committed = send(path + '/commit', b'')
                 break

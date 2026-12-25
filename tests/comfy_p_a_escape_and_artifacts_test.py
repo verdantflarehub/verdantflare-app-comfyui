@@ -1418,6 +1418,69 @@ class ComfyPAEscapeAndArtifactsTest(unittest.TestCase):
         self.assertEqual(prow_b['quarantined'], 1)
         self.assertEqual(prow_b['dirty_task_id'], t3['id'])
 
+    def test_partial_output_failure_scrubs_inputs_and_outputs(self):
+        from unittest.mock import Mock
+        from app.protocol import request_id
+
+        def engine(*, workspace_root, task_id, **kwargs):
+            folder = workspace_root / 'outputs' / 'vf' / task_id
+            folder.mkdir(parents=True, exist_ok=True)
+            for filename in ('out_9_001_.png', 'out_9_002_preview.png', 'out_9_003_.png'):
+                (folder / filename).write_bytes(make_png_bytes(32, 32))
+
+        runner = HeadlessPoolRunner(self.workspace, worker_id='test-worker', default_engine_callback=engine)
+        store = Mock()
+        store.upload_artifact.side_effect = [{'media_id': 'vfa1_' + request_id()}, Error('ARTIFACT_UPLOAD_FAILED', 502)]
+        tid = str(uuid.uuid4())
+        with self.assertRaisesRegex(Error, 'ARTIFACT_UPLOAD_FAILED'):
+            runner.execute_isolated(
+                principal=USER_A, project_id=PROJECT_A, task_id=tid,
+                compiled_prompt={'9': {'class_type': 'SaveImage', 'inputs': {'filename_prefix': f'vf/{tid}/out_9'}}},
+                output_node_ids=['9'], artifact_store=store,
+                materialized_blobs=[dict(slot_index=0, param_name='input', param_type='artifact_image',
+                                         artifact_id='vfa1_' + request_id(), filename='in_0_aabbccddeeff.png',
+                                         data=make_png_bytes(32, 32))])
+        self.assertEqual([c.kwargs['filename'] for c in store.upload_artifact.call_args_list],
+                         ['out_9_001_.png', 'out_9_003_.png'])
+        self.assertFalse((self.workspace / 'inputs' / tid).exists())
+        self.assertFalse((self.workspace / 'outputs' / 'vf' / tid).exists())
+
+    def test_resumed_dispatch_reauthorizes_and_replaces_cached_inputs(self):
+        from unittest.mock import Mock
+        from app.execution import ExecutionAdapter
+        from app.protocol import request_id
+
+        fixed = 'vfa1_' + request_id()
+        task = dict(id=str(uuid.uuid4()), prompt_id=str(uuid.uuid4()), project_id=PROJECT_A,
+                    organization_id=ORG, owner_id=USER_A.user_id, cancel_requested=False,
+                    materialized_inputs={('3', 'image'): 'old'},
+                    snapshot={'prompt': {'3': {'class_type': 'LoadImage', 'inputs': {}}},
+                              'inputs': [dict(node_id='3', input_key='image', artifact_id=fixed)]})
+        for revoked in (False, True):
+            app, native = Mock(), Mock()
+            app.policy.model = None
+            app.store.observe_worker.return_value = 1
+            app.store.current_execution.return_value = None
+            app.store.current_collecting.return_value = None
+            app.store.claim_next.return_value = task
+            app.store.inspect.return_value = task
+            app.store.set_task_materialized_inputs.return_value = dict(task, materialized_inputs={('3', 'image'): 'new'})
+            native.materialize_task_input.return_value = {'relative_path': 'new'}
+            native.position.return_value = None
+            if revoked:
+                app.artifact_store.read_artifact.side_effect = Error('FORBIDDEN', 403)
+            else:
+                app.artifact_store.read_artifact.return_value = {'data': make_png_bytes(12, 12)}
+            ExecutionAdapter(app, native, 1).tick()
+            app.authorize_task.assert_called_once_with(task)
+            app.artifact_store.read_artifact.assert_called_once_with(USER_A, PROJECT_A, fixed)
+            if revoked:
+                native.submit.assert_not_called()
+                app.store.fail.assert_called_once_with(task['id'], 1, 'FORBIDDEN')
+            else:
+                app.store.set_task_materialized_inputs.assert_called_once_with(task['id'], 1, {('3', 'image'): 'new'})
+                native.submit.assert_called_once()
+
     def test_only_declared_final_outputs_are_collected(self):
         from worker.workspace_io import collect_task_output_files as worker_collect
 

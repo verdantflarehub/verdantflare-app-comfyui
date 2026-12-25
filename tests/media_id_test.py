@@ -69,7 +69,8 @@ def test_fixed_media_rechecks_scope_and_bytes(monkeypatch):
         read(version, urllib.error.HTTPError(download.full_url, 403, 'revoked', {}, None))
 
 
-def test_original_key_survives_lost_commit_and_restart(monkeypatch, request):
+@pytest.mark.parametrize('lost', ['commit', 'put', 'before_put'])
+def test_original_key_survives_lost_commit_and_restart(monkeypatch, request, lost):
     directory = TemporaryDirectory()
     request.addfinalizer(directory.cleanup)
     path = Path(directory.name) / 'index.sqlite'
@@ -88,10 +89,17 @@ def test_original_key_survives_lost_commit_and_restart(monkeypatch, request):
                                        version_id=request_id(), state='prepared')
             result = originals[slot]
         elif req.get_method() == 'PUT':
+            if lost == 'before_put' and len(writes) <= 2:
+                raise ConnectionResetError()
             puts.append(req.data)
+            if lost == 'put' and len(writes) == 1:
+                raise ConnectionResetError()
             result = {}
         else:
             entry = originals[writes[-1]['output_id']]
+            if not puts:
+                body = io.BytesIO(b'{"code":"CONTENT_NOT_READY"}')
+                raise urllib.error.HTTPError(req.full_url, 409, 'not ready', {}, body)
             entry['state'] = 'committed'
             if len(writes) <= 2:
                 raise ConnectionResetError()
