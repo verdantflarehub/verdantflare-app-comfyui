@@ -33,6 +33,54 @@ def response(data, mime='image/png'):
     return resp
 
 
+def test_quote_metadata_only_uses_budget(monkeypatch):
+    actor = Principal(request_id(), request_id())
+    project, media = request_id(), 'vfa1_' + request_id()
+    client = StudioArtifactClient('http://localhost', 'test')
+    opener = Mock()
+    monkeypatch.setattr(client, '_build_opener', lambda: opener)
+
+    def reply(req, timeout):
+        assert req.full_url == 'http://localhost/mcp' and req.get_method() == 'POST'
+        headers = {k.lower(): v for k, v in req.header_items()}
+        assert headers['authorization'] == 'Bearer test'
+        assert headers['x-user-id'] == actor.user_id and headers['x-organization-id'] == actor.organization_id
+        assert headers['x-project-id'] == project and headers['x-request-id']
+        assert headers['accept-encoding'] == 'identity'
+        rpc = json.loads(req.data)
+        assert rpc['method'] == 'tools/call' and rpc['jsonrpc'] == '2.0'
+        assert rpc['params'] == dict(name='artifact.budget', arguments=dict(
+            tool='artifact.lookup', arguments=dict(project_id=project, artifact_id=media)))
+        basis = dict(operation='lookup', count=1, size_bytes=12, mime='image/png')
+        quote = dict(tool='artifact.lookup', status='free', items=[], points=None, reason=None, basis=basis)
+        result = dict(isError=False, structuredContent=quote)
+        envelope = dict(jsonrpc='2.0', id=rpc['id'], result=result)
+        mutate(envelope, result, quote, basis)
+        return response(json.dumps(envelope).encode(), 'application/json')
+
+    opener.open.side_effect = reply
+    mutate = lambda *args: None
+    assert client.quote_metadata(actor, project, media) == dict(size=12, mime='image/png')
+    assert opener.open.call_count == 1
+    for mutate, expected in [
+        (lambda e, r, q, b: e.update(id='stale'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: e.update(error={}), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: r.pop('isError'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: q.update(tool='artifact.read'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: q.update(status='unknown'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: b.pop('mime'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: b.update(mime='text/html'), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: b.update(size_bytes=True), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: b.update(size_bytes=(256 << 20) + 1), 'ARTIFACT_UNAVAILABLE'),
+        (lambda e, r, q, b: r.update(isError=True, structuredContent=dict(code='NOT_FOUND')), 'ARTIFACT_NOT_FOUND'),
+        (lambda e, r, q, b: r.update(isError=True, structuredContent=dict(code='PERMISSION_DENIED')), 'FORBIDDEN'),
+    ]:
+        opener.reset_mock()
+        with pytest.raises(Error, match=expected):
+            client.quote_metadata(actor, project, media)
+        assert opener.open.call_count == 1
+
+
 def test_fixed_media_rechecks_scope_and_bytes(monkeypatch):
     actor = Principal(request_id(), request_id())
     project = request_id()

@@ -1549,6 +1549,34 @@ class StudioArtifactClient:
             raise Error('INVALID_PARAMETERS', 400)
         return self._read_media(principal, project_id, artifact_id, metadata_only=True)
 
+    @staticmethod
+    def _parse_media_quote(reply, rpc_id):
+        if (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0'
+                or reply.get('id') != rpc_id or 'error' in reply):
+            raise Error('ARTIFACT_UNAVAILABLE', 502)
+        result = reply.get('result')
+        if not isinstance(result, dict) or not isinstance(result.get('structuredContent'), dict):
+            raise Error('ARTIFACT_UNAVAILABLE', 502)
+        quote = result['structuredContent']
+        if result.get('isError') is True:
+            if quote.get('code') == 'PERMISSION_DENIED':
+                raise Error('FORBIDDEN', 403)
+            if quote.get('code') == 'NOT_FOUND':
+                raise Error('ARTIFACT_NOT_FOUND', 404)
+            raise Error('ARTIFACT_UNAVAILABLE', 502)
+        basis = quote.get('basis')
+        if (result.get('isError') is not False or quote.get('tool') != 'artifact.lookup'
+                or quote.get('status') != 'free' or quote.get('items') != []
+                or quote.get('reason', False) is not None or quote.get('points', False) is not None
+                or not isinstance(basis, dict) or basis.get('operation') != 'lookup'
+                or type(basis.get('count')) is not int or basis['count'] != 1):
+            raise Error('ARTIFACT_UNAVAILABLE', 502)
+        size, mime = basis.get('size_bytes'), basis.get('mime')
+        if (type(size) is not int or not 0 < size <= (256 << 20)
+                or mime not in ('image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm')):
+            raise Error('ARTIFACT_UNAVAILABLE', 502)
+        return {'size': size, 'mime': mime}
+
     def _read_media(self, principal, project_id, media_id, *, metadata_only=False):
         if not all(valid_id(v) for v in (principal.organization_id, principal.user_id, project_id)):
             raise Error('FORBIDDEN', 403)
@@ -1558,7 +1586,7 @@ class StudioArtifactClient:
             headers = self._headers(principal, 'application/json' if body else None)
             headers.update({'X-Project-Id': project_id, 'X-Request-Id': request_id(),
                             'Accept-Encoding': 'identity'})
-            req = urllib.request.Request(f'{self.base_url}/v2/artifacts/media/{path}',
+            req = urllib.request.Request(f'{self.base_url}/{path}',
                                          data=body, headers=headers)
             with opener.open(req, timeout=self.timeout) as resp:
                 if resp.status != 200 or resp.headers.get('Content-Encoding', 'identity').lower() != 'identity':
@@ -1569,8 +1597,19 @@ class StudioArtifactClient:
                 return raw, resp.headers.get('Content-Type', '').split(';')[0].strip()
 
         try:
-            body = json.dumps({'artifact_id': media_id, 'project_id': project_id}).encode()
-            ver = json.loads(fetch('resolve', 65536, body)[0])
+            lookup = {'artifact_id': media_id, 'project_id': project_id}
+            if metadata_only:
+                rpc_id = request_id()
+                body = json.dumps({
+                    'jsonrpc': '2.0', 'id': rpc_id, 'method': 'tools/call',
+                    'params': {'name': 'artifact.budget', 'arguments': {
+                        'tool': 'artifact.lookup', 'arguments': lookup}},
+                }).encode()
+                raw, mime = fetch('mcp', 65536, body)
+                if mime != 'application/json':
+                    raise Error('ARTIFACT_UNAVAILABLE', 502)
+                return self._parse_media_quote(json.loads(raw), rpc_id)
+            ver = json.loads(fetch('v2/artifacts/media/resolve', 65536, json.dumps(lookup).encode())[0])
             if not isinstance(ver, dict):
                 raise Error('ARTIFACT_UNAVAILABLE', 502)
             source = ver.get('source')
@@ -1584,9 +1623,7 @@ class StudioArtifactClient:
                     or mime not in ('image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm')
                     or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
                 raise Error('ARTIFACT_UNAVAILABLE', 502)
-            if metadata_only:
-                return {'size': size, 'mime': mime}
-            data, actual_mime = fetch(f'{media_id}/content', size)
+            data, actual_mime = fetch(f'v2/artifacts/media/{media_id}/content', size)
             if len(data) != size or actual_mime != mime or hashlib.sha256(data).hexdigest() != digest:
                 raise Error('ARTIFACT_UNAVAILABLE', 502)
             return {'artifact_id': media_id, 'organization_id': principal.organization_id,
