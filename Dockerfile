@@ -16,7 +16,7 @@ COPY dashboard/ dashboard/
 COPY scripts/prepare_dashboard.py scripts/prepare_dashboard.py
 RUN python scripts/prepare_dashboard.py
 
-FROM ${PYTHON_IMAGE}
+FROM ${PYTHON_IMAGE} AS full
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /opt/vf
 COPY requirements-app.lock ./
