@@ -1550,22 +1550,11 @@ class StudioArtifactClient:
         return self._read_media(principal, project_id, artifact_id, metadata_only=True)
 
     @staticmethod
-    def _parse_media_quote(reply, rpc_id):
-        if (not isinstance(reply, dict) or reply.get('jsonrpc') != '2.0'
-                or reply.get('id') != rpc_id or 'error' in reply):
-            raise Error('ARTIFACT_UNAVAILABLE', 502)
-        result = reply.get('result')
-        if not isinstance(result, dict) or not isinstance(result.get('structuredContent'), dict):
-            raise Error('ARTIFACT_UNAVAILABLE', 502)
-        quote = result['structuredContent']
-        if result.get('isError') is True:
-            if quote.get('code') == 'PERMISSION_DENIED':
-                raise Error('FORBIDDEN', 403)
-            if quote.get('code') == 'NOT_FOUND':
-                raise Error('ARTIFACT_NOT_FOUND', 404)
+    def _parse_media_quote(quote):
+        if not isinstance(quote, dict) or len(quote) != 7:
             raise Error('ARTIFACT_UNAVAILABLE', 502)
         basis = quote.get('basis')
-        if (result.get('isError') is not False or quote.get('tool') != 'artifact.lookup'
+        if (not quote.get('estimated_at') or quote.get('tool') != 'artifact.lookup'
                 or quote.get('status') != 'free' or quote.get('items') != []
                 or quote.get('reason', False) is not None or quote.get('points', False) is not None
                 or not isinstance(basis, dict) or basis.get('operation') != 'lookup'
@@ -1591,6 +1580,8 @@ class StudioArtifactClient:
             with opener.open(req, timeout=self.timeout) as resp:
                 if resp.status != 200 or resp.headers.get('Content-Encoding', 'identity').lower() != 'identity':
                     raise Error('ARTIFACT_UNAVAILABLE', 502)
+                if metadata_only and resp.headers.get('X-Request-Id') != headers['X-Request-Id']:
+                    raise Error('ARTIFACT_UNAVAILABLE', 502)
                 raw = resp.read(limit + 1)
                 if len(raw) > limit:
                     raise Error('ARTIFACT_UNAVAILABLE', 502)
@@ -1599,16 +1590,11 @@ class StudioArtifactClient:
         try:
             lookup = {'artifact_id': media_id, 'project_id': project_id}
             if metadata_only:
-                rpc_id = request_id()
-                body = json.dumps({
-                    'jsonrpc': '2.0', 'id': rpc_id, 'method': 'tools/call',
-                    'params': {'name': 'artifact.budget', 'arguments': {
-                        'tool': 'artifact.lookup', 'arguments': lookup}},
-                }).encode()
-                raw, mime = fetch('mcp', 65536, body)
+                body = json.dumps({'tool': 'artifact.lookup', 'arguments': lookup}).encode()
+                raw, mime = fetch('v2/artifacts/media/budget', 65536, body)
                 if mime != 'application/json':
                     raise Error('ARTIFACT_UNAVAILABLE', 502)
-                return self._parse_media_quote(json.loads(raw), rpc_id)
+                return self._parse_media_quote(json.loads(raw))
             ver = json.loads(fetch('v2/artifacts/media/resolve', 65536, json.dumps(lookup).encode())[0])
             if not isinstance(ver, dict):
                 raise Error('ARTIFACT_UNAVAILABLE', 502)
