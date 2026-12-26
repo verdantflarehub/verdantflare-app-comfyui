@@ -40,7 +40,7 @@ class Editing:
             out['closed_reason'] = row['closed_reason']
         return out
 
-    def session(self, db, principal, instance_id, project_id, session_id, *, live=True, write=False, allow_org_member=False):
+    def session(self, db, principal, instance_id, project_id, session_id, *, live=True, write=False, allow_org_member=False, readonly=False):
         instance = (self.store.instance_in_org(db, principal, instance_id)
                     if allow_org_member else self.store.instance(db, principal, instance_id))
         row = db.execute('''SELECT * FROM edit_sessions WHERE id=? AND instance_id=?
@@ -58,7 +58,7 @@ class Editing:
             if instance['generation'] != row['generation']:
                 raise TaskError('STALE_GENERATION')
             if row['closed'] or now >= row['expires'] or now < row['last_seen']:
-                if not row['closed']:
+                if not readonly and not row['closed']:
                     db.execute('UPDATE edit_sessions SET closed=1 WHERE id=?', (session_id,))
                 if 'closed_reason' in row.keys() and row['closed_reason'] == 'closed_by_restart':
                     raise TaskError('SESSION_CLOSED_BY_RESTART')

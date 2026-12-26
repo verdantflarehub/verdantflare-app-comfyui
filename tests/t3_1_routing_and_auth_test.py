@@ -376,10 +376,10 @@ class T31RoutingAndAuthTest(unittest.TestCase):
         server = Server(('127.0.0.1', 0), None, APP_TOKEN, manager=manager)
         port = self._serve(server)
 
-        # 1. Interactive alias in `created` (hibernated) state serves 25 tools, runtime_spec, object_info, and sessions!
+        # 1. Interactive alias in `created` (hibernated) state serves 26 tools, runtime_spec, object_info, and sessions!
         status, listed = self._mcp_post(port, alias, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}})
         self.assertEqual(status, 200)
-        self.assertEqual(len(listed['result']['tools']), 25)
+        self.assertEqual(len(listed['result']['tools']), 26)
 
         _, is_err, spec = self._mcp_tool_call(port, alias, 'diag.runtime_spec', {'project_id': self.project_a})
         self.assertFalse(is_err)
@@ -404,6 +404,11 @@ class T31RoutingAndAuthTest(unittest.TestCase):
         self.assertEqual(status, 200)
         headless_names = {t['name'] for t in h_listed['result']['tools']}
         self.assertEqual(headless_names, set(HEADLESS_ALLOWED_TOOLS))
+        self.assertEqual(len(headless_names), 9)
+        _, is_err, problem = self._mcp_tool_call(port, 'comfyui-api', 'comfyui.budget',
+                                                 {'tool': 'task.submit', 'arguments': {}})
+        self.assertTrue(is_err)
+        self.assertEqual(problem['code'], 'tool_not_found')
 
         for forbidden_tool, bad_args in [
             ('session.open', {'project_id': self.project_a, 'base_revision_id': self.revision_id, 'mode': 'read', 'idempotency_key': 'headless-forbid-1'}),

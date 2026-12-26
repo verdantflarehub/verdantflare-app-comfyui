@@ -402,6 +402,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except Error as exc:
                         value, failed = exc.payload(), True
                     result = {'content': [{'type': 'text', 'text': encode(value).decode()}], 'isError': failed}
+                    if params['name'] == 'comfyui.budget':
+                        result['structuredContent'] = value
                 else:
                     return self.reply(200, {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'Method not found'}})
                 return self.reply(200, {'jsonrpc': '2.0', 'id': rid, 'result': result})

@@ -331,6 +331,18 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
             rejected, _ = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', bad)
             self.assertEqual(rejected, 400)
         self.assertEqual(len(self.engine_runs), before)
+        quote_args = {k: v for k, v in invoke_args.items() if k != 'idempotency_key'}
+        with self.store.transaction() as db:
+            ledger_before = tuple(db.iterdump())
+        status, quote = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'comfyui.budget',
+                                        {'tool': 'api.invoke', 'arguments': quote_args})
+        self.assertEqual(status, 200, quote)
+        self.assertEqual(quote['status'], 'unknown')
+        self.assertEqual(quote['basis']['version'], invoke_args['version'])
+        self.assertEqual(quote['basis']['media_count'], 1)
+        self.assertEqual(len(self.engine_runs), before)
+        with self.store.transaction() as db:
+            self.assertEqual(tuple(db.iterdump()), ledger_before)
         st_inv, inv_1 = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'api.invoke', invoke_args)
         self.assertEqual(st_inv, 200, inv_1)
         self.assertEqual(inv_1['state'], 'succeeded')

@@ -1,5 +1,6 @@
 """One domain boundary shared by Studio HTTP, interactive instance MCP, and headless API MCP."""
 from copy import deepcopy
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -81,6 +82,7 @@ HEADLESS_ALIAS = 'comfyui-api'
 INTERACTIVE_ALIAS_RE = re.compile(r'^comfyui[A-Za-z0-9]{1,57}\Z')
 
 HEADLESS_ALLOWED_TOOLS = frozenset({
+    'comfyui.budget',
     'api.list',
     'api.describe',
     'api.invoke',
@@ -309,6 +311,125 @@ def _check_invocation_replay(service, principal, project, response):
         digests.append(f"{binding['param_name']}:{art['sha256']}")
     if hashlib.sha256(canonical(digests).encode()).hexdigest() != task.get('input_artifacts_sha256'):
         raise Error('ARTIFACT_BINDING_MISMATCH', 409)
+
+
+def _reject_budget_controls(args):
+    if isinstance(args, dict):
+        for key in args:
+            if key.replace('_', '').lower() in {'budget', 'budgetlimit', 'budgetunit', 'priceceiling', 'budgetpercall', 'totalbudget', 'maxcost',
+                                                'costlimit', 'maxprice', 'points', 'platformpoints', 'quoteid'}:
+                raise Error('unsupported_parameter', details={'field': key})
+
+
+def _workflow_basis(prompt, overrides):
+    # Keep separate node specifications. A branch is not another invocation.
+    nodes, outputs = [], 0
+    for nid, node in prompt.items():
+        inputs = node.get('inputs', {})
+        values = {}
+        for key in ('width', 'height', 'batch_size', 'frames', 'num_frames', 'steps', 'length'):
+            value = overrides.get((nid, key), inputs.get(key))
+            if type(value) is int and value > 0:
+                values[key] = value
+        if values:
+            nodes.append(values)
+        if node.get('class_type') in {'SaveImage', 'SaveVideo', 'VHS_VideoCombine', 'SaveAnimatedWEBP'}:
+            outputs += 1
+    return {'node_count': len(prompt), 'specifications': nodes, 'output_nodes': outputs or None}
+
+
+def _quote(service, principal, envelope):
+    if not isinstance(envelope, dict) or set(envelope) != {'tool', 'arguments'} or not isinstance(envelope['arguments'], dict):
+        raise Error('invalid_argument', details={'field': 'arguments'})
+    name, args = envelope['tool'], envelope['arguments']
+    if not isinstance(name, str) or name == 'comfyui.budget' or name not in {t['name'] for t in service.tools_list()}:
+        raise Error('tool_not_found', 404)
+    _reject_budget_controls(args)
+    schema = VALIDATORS[name].schema
+    schema = {**schema, 'required': [k for k in schema.get('required', []) if k != 'idempotency_key']}
+    canonical(args)
+    enforce_strict_json_integers(schema, args, error_code='invalid_argument')
+    violation = next(Draft202012Validator(schema).iter_errors(args), None)
+    if violation:
+        path = ['arguments', *map(str, violation.path)]
+        if violation.validator == 'required':
+            path.extend([k for k in violation.validator_value if k not in violation.instance][:1])
+        raise Error('invalid_argument', details={'field': '.'.join(path)})
+    if name in ('workflow.validate', 'workflow.update', 'task.submit', 'api.invoke', 'api.publish'):
+        validate_media_transport(args)
+    headless = service.alias == HEADLESS_ALIAS
+    project = args.get('project_id')
+    if name == 'instance.capabilities' or name.startswith('repair.'):
+        service.authorize_instance(service.alias, principal)
+    write = name.startswith('repair.') or name in {'task.submit', 'task.cancel', 'workflow.validate',
+                                                    'workflow.update', 'api.invoke', 'api.publish', 'model.ensure'}
+    access = {}
+    if name == 'session.open':
+        write = args['mode'] == 'edit'
+        access['revision_id'] = args['base_revision_id']
+    if 'session_id' in args:
+        with service.store.transaction() as db:
+            row = service.editing.session(db, principal, service.instance_id, project, args['session_id'],
+                live=name != 'session.close', allow_org_member=principal.user_id != service.principal.user_id, readonly=True)
+            if name == 'workflow.update' and row['mode'] != 'edit':
+                raise Error('EDIT_REQUIRED', 403)
+            if name == 'session.renew':
+                write = row['mode'] == 'edit'
+            access['revision_id'] = row['revision_id']
+    if project is not None:
+        service.project_access.check(principal, project, write=write, **access)
+    if name == 'api.publish' and args.get('mount_channel', 'none') != 'none':
+        if not getattr(principal, 'is_admin', False):
+            raise Error('FORBIDDEN', 403)
+        if args['mount_channel'] != args['spec'].get('output_modality'):
+            raise Error('invalid_argument', details={'field': 'arguments.mount_channel'})
+    if name == 'diag.logs' and 'since_seq' in args and not args.get('boot_id'):
+        raise Error('invalid_argument', details={'field': 'arguments.boot_id'})
+    if 'task_id' in args or 'smoke_task_id' in args:
+        task_id = args.get('task_id', args.get('smoke_task_id'))
+        if headless or name == 'diag.execution_trace':
+            service.store.get_task_for_trace(principal, project, task_id,
+                instance_id=None if headless else service.instance_id, headless_only=headless)
+        else:
+            task = service.store.get(principal, task_id, project, allow_org_member=principal.user_id != service.principal.user_id)
+            if task['instance_id'] != service.instance_id and task.get('execution_pool') != 'headless_api':
+                raise Error('NOT_FOUND', 404)
+    basis = {'count': 1, 'operation': name, 'instance_alias': service.alias}
+    bindings = []
+    if 'snapshot' in args:
+        snapshot = args['snapshot']
+        service.policy.validate(snapshot)
+        basis.update(_workflow_basis(snapshot['prompt'], {}))
+        bindings = snapshot.get('inputs', [])
+    if name in {'api.describe', 'api.invoke'}:
+        pub = service.store.get_published_workflow_api(principal.organization_id, project, args['endpoint_slug'], version=args.get('version'))
+        basis.update(endpoint_slug=pub['endpoint_slug'], version=pub['version'], output_modality=pub['output_modality'])
+        if name == 'api.invoke':
+            prompt = pub['frozen_api_prompt']
+            resolved = validate_and_resolve_invocation_inputs(pub['spec'], prompt, args['params'], resolve_seeds=False)
+            basis.update(_workflow_basis(prompt, resolved['resolved_scalars']))
+            bindings = resolved['media_bindings']
+    if bindings:
+        metadata = getattr(service.artifact_store, 'quote_metadata', None)
+        if metadata is None:
+            raise Error('ARTIFACT_STORE_UNAVAILABLE', 503)
+        for binding in bindings:
+            metadata(principal, project, binding['artifact_id'])
+        basis['media_count'] = len(bindings)
+    unknown = name in {'api.invoke', 'task.submit', 'model.ensure'}
+    return {'tool': name, 'estimated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'basis': basis, 'status': 'unknown' if unknown else 'free',
+            'items': [{'source': 'comfyui', 'unit': None, 'amount': None}] if unknown else [],
+            'points': None, 'reason': 'No reliable native rate for this workload.' if unknown else None}
+
+
+def _budget(service, principal, envelope):
+    try:
+        return _quote(service, principal, envelope)
+    except TaskError as exc:
+        raise Error(str(exc), TASK_ERROR_STATUS.get(str(exc), 409)) from None
+    except (ValueError, TypeError, RecursionError):
+        raise Error('invalid_argument', details={'field': 'arguments'}) from None
 
 
 def _execute_api_invoke(
@@ -1047,6 +1168,9 @@ class Application:
         elif not _transport_authorized:
             self.authorize_org_instance(alias, principal)
 
+        _reject_budget_controls(arguments)
+        if name == 'comfyui.budget':
+            return _budget(self, principal, arguments)
         if name not in ALL_VALIDATORS:
             raise Error('UNKNOWN_TOOL', 404)
         err_code = _schema_error_code(name)
@@ -2261,6 +2385,9 @@ class HeadlessAPIService:
             self.authorize_mcp_transport(alias, principal)
         if not isinstance(name, str) or name not in ALL_VALIDATORS:
             raise Error('UNKNOWN_TOOL', 404)
+        _reject_budget_controls(arguments)
+        if name == 'comfyui.budget':
+            return _budget(self, principal, arguments)
         if name not in HEADLESS_ALLOWED_TOOLS:
             raise Error('TOOL_NOT_ALLOWED_ON_HEADLESS_ALIAS', 403)
         if not isinstance(arguments, dict):

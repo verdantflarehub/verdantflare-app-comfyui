@@ -1241,6 +1241,15 @@ class InMemoryArtifactStore:
         self._lock = threading.Lock()
         self._items: dict[str, dict] = {}
 
+    def quote_metadata(self, principal, project_id, artifact_id):
+        with self._lock:
+            rec = self._items.get(artifact_id)
+            if rec is None:
+                raise Error('ARTIFACT_NOT_FOUND', 404)
+            if rec['organization_id'] != principal.organization_id or rec['project_id'] != project_id:
+                raise Error('FORBIDDEN', 403)
+            return {'size': len(rec['data']), 'mime': rec.get('mime_type')}
+
     def put_fixture(
         self,
         *,
@@ -1535,7 +1544,12 @@ class StudioArtifactClient:
                 'data': raw,
             }
 
-    def _read_media(self, principal, project_id, media_id):
+    def quote_metadata(self, principal, project_id, artifact_id):
+        if not valid_media_id(artifact_id):
+            raise Error('INVALID_PARAMETERS', 400)
+        return self._read_media(principal, project_id, artifact_id, metadata_only=True)
+
+    def _read_media(self, principal, project_id, media_id, *, metadata_only=False):
         if not all(valid_id(v) for v in (principal.organization_id, principal.user_id, project_id)):
             raise Error('FORBIDDEN', 403)
         opener = self._build_opener()
@@ -1570,6 +1584,8 @@ class StudioArtifactClient:
                     or mime not in ('image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm')
                     or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
                 raise Error('ARTIFACT_UNAVAILABLE', 502)
+            if metadata_only:
+                return {'size': size, 'mime': mime}
             data, actual_mime = fetch(f'{media_id}/content', size)
             if len(data) != size or actual_mime != mime or hashlib.sha256(data).hexdigest() != digest:
                 raise Error('ARTIFACT_UNAVAILABLE', 502)

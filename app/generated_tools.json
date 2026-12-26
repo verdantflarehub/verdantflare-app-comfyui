@@ -1,6 +1,6 @@
 {
   "generated_from": "verdantflare-design/docs/design/app/comfyui/mcp-tools.v1.json",
-  "source_sha256": "c63b0bad69b198a72a00ba213c814b9dd0a263f9eea8713add8d512d31b3575f",
+  "source_sha256": "0a13e30062262f90dc930953959e56a55816656195248ad458a6d12d7945a960",
   "contract_version": "comfyui-v1",
   "status": "draft-pending-cp1",
   "tools": [
@@ -1995,6 +1995,33 @@
       },
       "annotations": {
         "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "comfyui.budget",
+      "description": "Estimate a published operation on this instance without starting a workflow or changing tasks.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tool",
+          "arguments"
+        ],
+        "properties": {
+          "tool": {
+            "type": "string",
+            "minLength": 1
+          },
+          "arguments": {
+            "type": "object"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false

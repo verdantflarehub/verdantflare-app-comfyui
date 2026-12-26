@@ -315,6 +315,28 @@ class ServiceTest(unittest.TestCase):
                 with self.assertRaises(Error):
                     self.policy.validate(snap)
 
+    def test_readonly_budget(self):
+        args = {'project_id': PROJECT, 'snapshot': snapshot(self.model)}
+        with self.store.transaction() as db:
+            ledger_before = tuple(db.iterdump())
+        status, rpc = self.call('comfyui.budget', {'tool': 'task.submit', 'arguments': args}, mcp=True)
+        self.assertEqual(status, 200)
+        quote = rpc['result']['structuredContent']
+        self.assertEqual(quote['status'], 'unknown')
+        self.assertEqual(quote['basis']['output_nodes'], 1)
+        self.assertIn({'width': 1024, 'height': 1024, 'batch_size': 1}, quote['basis']['specifications'])
+        self.assertIsNone(quote['points'])
+        self.assertIsNone(quote['items'][0]['amount'])
+        forbidden = snapshot(self.model)
+        forbidden['prompt']['1']['class_type'] = 'NotInCatalog'
+        self.assertNotEqual(self.call('comfyui.budget', {'tool': 'task.submit',
+                            'arguments': {**args, 'snapshot': forbidden}})[0], 200)
+        for target in ('instance.get', 'comfyui.budget', 'missing'):
+            self.assertEqual(self.call('comfyui.budget', {'tool': target, 'arguments': {}})[0], 404)
+        self.assertEqual(self.call('task.submit', {**args, 'budget_limit': None})[1]['code'], 'unsupported_parameter')
+        with self.store.transaction() as db:
+            self.assertEqual(tuple(db.iterdump()), ledger_before)
+
     def test_submit_response_loss_reconciles_without_resubmission(self):
         task = self.submit()
         self.backend.lost_submit = True
@@ -416,7 +438,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn('result', value)
             if method == 'tools/list':
-                self.assertEqual(len(value['result']['tools']), 25)
+                self.assertEqual(len(value['result']['tools']), 26)
         status, _ = self.call('', {}, mcp=True, raw=encode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         self.assertEqual(status, 202)
         status, _ = self.call('', {}, mcp=True, raw=encode({'jsonrpc': '2.0', 'method': 'tools/call', 'params': {'name': 'task.submit'}}))

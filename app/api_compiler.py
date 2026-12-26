@@ -1622,6 +1622,7 @@ def validate_and_resolve_invocation_inputs(
     caller_inputs: dict,
     *,
     preset_seeds: dict[str, int] | None = None,
+    resolve_seeds: bool = True,
 ) -> dict:
     """Strictly validate caller inputs (no coercion, no JSON re-decoding) and resolve deterministic seeds."""
     if not isinstance(caller_inputs, dict) or any(k in FORBIDDEN_DYNAMIC_KEYS for k in caller_inputs):
@@ -1713,6 +1714,8 @@ def validate_and_resolve_invocation_inputs(
             resolved_scalars[(nid, ikey)] = val
 
     resolved_seeds: dict[str, int] = {}
+    if not resolve_seeds:
+        return {'resolved_scalars': resolved_scalars, 'resolved_seeds': {}, 'media_bindings': media_bindings}
     seed_policy = spec['seed_policy']
     for nid in sorted(frozen_api_prompt, key=lambda x: int(x)):
         node = frozen_api_prompt[nid]
