@@ -410,6 +410,14 @@ class T31RoutingAndAuthTest(unittest.TestCase):
         self.assertTrue(is_err)
         self.assertEqual(problem['code'], 'tool_not_found')
 
+        for key in ('approval', 'approved', 'approval_id', 'budget_approved'):
+            for name, payload in (('api.invoke', {key: None}),
+                                  ('comfyui.budget', {'tool': 'api.invoke', 'arguments': {key: False}})):
+                _, is_err, problem = self._mcp_tool_call(port, 'comfyui-api', name, payload)
+                self.assertTrue(is_err)
+                self.assertEqual(problem['code'], 'unsupported_parameter')
+                self.assertEqual(problem['field'], key)
+
         for forbidden_tool, bad_args in [
             ('session.open', {'project_id': self.project_a, 'base_revision_id': self.revision_id, 'mode': 'read', 'idempotency_key': 'headless-forbid-1'}),
             ('repair.free_vram', {'project_id': self.project_a, 'idempotency_key': 'headless-forbid-2'}),

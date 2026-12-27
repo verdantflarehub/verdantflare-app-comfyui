@@ -317,7 +317,8 @@ def _reject_budget_controls(args):
     if isinstance(args, dict):
         for key in args:
             if key.replace('_', '').lower() in {'budget', 'budgetlimit', 'budgetunit', 'priceceiling', 'budgetpercall', 'totalbudget', 'maxcost',
-                                                'costlimit', 'maxprice', 'points', 'platformpoints', 'quoteid'}:
+                                                'costlimit', 'maxprice', 'points', 'platformpoints', 'quoteid',
+                                                'approval', 'approved', 'approvalid', 'budgetapproved'}:
                 raise Error('unsupported_parameter', details={'field': key})
 
 

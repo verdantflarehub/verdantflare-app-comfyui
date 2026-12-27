@@ -333,7 +333,16 @@ class ServiceTest(unittest.TestCase):
                             'arguments': {**args, 'snapshot': forbidden}})[0], 200)
         for target in ('instance.get', 'comfyui.budget', 'missing'):
             self.assertEqual(self.call('comfyui.budget', {'tool': target, 'arguments': {}})[0], 404)
-        self.assertEqual(self.call('task.submit', {**args, 'budget_limit': None})[1]['code'], 'unsupported_parameter')
+        for key in ('budget_limit', 'approval', 'approved', 'approval_id', 'budget_approved', 'budgetApproved'):
+            rejected = {**args, key: None}
+            for name, payload in (('task.submit', rejected),
+                                  ('comfyui.budget', {'tool': 'task.submit', 'arguments': rejected}),
+                                  ('comfyui.budget', {'tool': 'task.submit', 'arguments': args, key: False})):
+                with self.subTest(tool=name, field=key):
+                    status, problem = self.call(name, payload)
+                    self.assertEqual(status, 400)
+                    self.assertEqual(problem['code'], 'unsupported_parameter')
+                    self.assertEqual(problem['field'], key)
         with self.store.transaction() as db:
             self.assertEqual(tuple(db.iterdump()), ledger_before)
 
