@@ -371,14 +371,21 @@ def _measure_published(service, principal, args):
         for binding in bindings:
             metadata(principal, project, binding['artifact_id'])
         basis['media_count'] = len(bindings)
-    digest = normalize_repo_digest(service.worker_image_digest)
-    local = bool(digest and digest == normalize_repo_digest(pub.get('worker_image_digest'))
-                 and prompt and all(n.get('class_type') in _LOCAL_NODES for n in prompt.values()))
+    # A configured digest alone does not establish which worker is running.
+    current, mismatch = resolve_headless_executor_digest_state(
+        headless_runner=service.headless_runner,
+        fallback_worker_image_digest=service.worker_image_digest,
+    )
+    binding = evaluate_published_workflow_digest_compatibility(
+        pub.get('worker_image_digest'), current_exec_digest=current, runner_config_mismatch=mismatch,
+    )
+    local = bool(binding['available'] and prompt
+                 and all(n.get('class_type') in _LOCAL_NODES for n in prompt.values()))
     basis['local_only'] = local
     return {'tool': name, 'estimated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             'basis': basis, 'status': 'free' if local else 'unknown',
             'items': [] if local else [{'source': 'comfyui', 'unit': None, 'amount': None}],
-            'points': None, 'reason': None if local else 'Workflow execution source is unverified.'}
+            'points': None, 'reason': None if local else (binding['reason'] or 'workflow_source_unverified')}
 
 
 # Only audited built-in nodes may be counted as local. A custom node

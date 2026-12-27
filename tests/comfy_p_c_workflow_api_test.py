@@ -348,6 +348,26 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
         self.assertEqual(quote['status'], 'free' if quote['basis']['local_only'] else 'unknown')
         self.assertEqual(quote['basis']['version'], invoke_args['version'])
         self.assertEqual(quote['basis']['media_count'], 1)
+        # The publication and configured digest alone must never imply a free remote worker.
+        class Worker:
+            def runtime_spec(self, worker_id):
+                return {'image_digest': self.digest, 'boot_id': 'observed'}
+
+        client = Worker()
+        previous = self.headless_runner.worker_client
+        self.headless_runner.worker_client = client
+        try:
+            for client.digest, reason in ((None, 'worker_image_digest_unknown'),
+                                          ('sha256:' + 'e' * 64, 'worker_image_digest_mismatch')):
+                status, measured = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'measure', quote_args)
+                self.assertEqual(status, 200)
+                self.assertEqual(measured['status'], 'unknown')
+                self.assertEqual(measured['reason'], reason)
+                self.assertFalse(measured['basis']['local_only'])
+                self.assertIsNone(measured['items'][0]['amount'])
+                self.assertIsNone(measured['points'])
+        finally:
+            self.headless_runner.worker_client = previous
         self.assertEqual(len(self.engine_runs), before)
         with self.store.transaction() as db:
             self.assertEqual(tuple(db.iterdump()), ledger_before)
