@@ -348,6 +348,16 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
         self.assertEqual(quote['status'], 'free' if quote['basis']['local_only'] else 'unknown')
         self.assertEqual(quote['basis']['version'], invoke_args['version'])
         self.assertEqual(quote['basis']['media_count'], 1)
+        from unittest.mock import patch
+        for meta, expected in (({'size': 12, 'mime': 'video/mp4'}, 400),
+                               ({'size': True, 'mime': 'image/png'}, 502),
+                               ({'size': (256 << 20) + 1, 'mime': 'image/png'}, 502)):
+            with (patch.object(self.artifact_store, 'quote_metadata', return_value=meta),
+                  patch.object(self.artifact_store, 'read_artifact', side_effect=AssertionError('content read'))):
+                status, rejected = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'measure', quote_args)
+                self.assertEqual(status, expected, rejected)
+                self.assertNotIn('basis', rejected)
+                self.assertEqual(len(self.engine_runs), before)
         # The publication and configured digest alone must never imply a free remote worker.
         class Worker:
             def runtime_spec(self, worker_id):

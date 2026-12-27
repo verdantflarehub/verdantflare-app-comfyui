@@ -368,8 +368,17 @@ def _measure_published(service, principal, args):
         metadata = getattr(service.artifact_store, 'quote_metadata', None)
         if metadata is None:
             raise Error('ARTIFACT_STORE_UNAVAILABLE', 503)
+        # Mirror parse_media_header's accepted input kinds without opening the media.
+        images = ('image/png', 'image/jpeg', 'image/webp')
+        accepted = {'artifact_image': images, 'artifact_mask': images, 'artifact_video': ('video/mp4',)}
         for binding in bindings:
-            metadata(principal, project, binding['artifact_id'])
+            meta = metadata(principal, project, binding['artifact_id'])
+            if (not isinstance(meta, dict) or type(meta.get('size')) is not int
+                    or not 0 < meta['size'] <= 256 << 20):
+                raise Error('ARTIFACT_UNAVAILABLE', 502)
+            kind = binding['param_type']
+            if meta.get('mime') not in accepted.get(kind, ()):
+                raise Error('INVALID_PARAMETERS', 400, details={'reason': 'UNSUPPORTED_MEDIA_FORMAT', 'expected': kind})
         basis['media_count'] = len(bindings)
     # A configured digest alone does not establish which worker is running.
     current, mismatch = resolve_headless_executor_digest_state(
