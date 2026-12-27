@@ -9,6 +9,7 @@ import sqlite3
 
 from .protocol import Error, ProjectAccess, authenticate, decode, encode, token_valid, valid_id, valid_media_id
 from .service import (
+    measure_workflow,
     Application,
     CONTRACT,
     HEADLESS_ALIAS,
@@ -319,7 +320,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, value)
             app = self.server.app
             target_alias = None
-            if self.path.startswith('/internal/mcp/'):
+            measure = self.path == '/internal/apps/comfyui-api/measure'
+            if measure:
+                mcp, target_alias = False, HEADLESS_ALIAS
+            elif self.path.startswith('/internal/mcp/'):
                 cand = self.path[len('/internal/mcp/'):]
                 if cand and '/' not in cand and '?' not in cand:
                     mcp, target_alias = True, cand
@@ -363,9 +367,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if len(versions) > 1 or versions and versions[0] != PROTOCOL:
                     raise Error('UNSUPPORTED_PROTOCOL_VERSION')
                 body = self.body()
+                if measure:
+                    return self.reply(200, measure_workflow(svc, principal, body))
                 if not mcp:
                     if not isinstance(body, dict) or set(body) != {'name', 'arguments'}:
                         raise Error('INVALID_REQUEST')
+                    # Temporary compatibility for installed Image and Video clients only.
+                    if target_alias == HEADLESS_ALIAS and body['name'] == 'comfyui.budget':
+                        legacy = body['arguments']
+                        if (not isinstance(legacy, dict) or set(legacy) != {'tool', 'arguments'}
+                                or legacy['tool'] != 'api.invoke'):
+                            raise Error('UNKNOWN_TOOL', 404)
+                        return self.reply(200, measure_workflow(svc, principal, legacy['arguments']))
                     return self.reply(200, svc.call(target_alias, principal, body['name'], body['arguments'], _transport_authorized=True))
                 if (not isinstance(body, dict) or set(body) - {'jsonrpc', 'id', 'method', 'params'}
                         or body.get('jsonrpc') != '2.0' or not isinstance(body.get('method'), str)
@@ -402,8 +415,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except Error as exc:
                         value, failed = exc.payload(), True
                     result = {'content': [{'type': 'text', 'text': encode(value).decode()}], 'isError': failed}
-                    if params['name'] == 'comfyui.budget':
-                        result['structuredContent'] = value
                 else:
                     return self.reply(200, {'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32601, 'message': 'Method not found'}})
                 return self.reply(200, {'jsonrpc': '2.0', 'id': rid, 'result': result})

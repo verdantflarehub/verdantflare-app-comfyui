@@ -126,6 +126,9 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
         raw_body: bytes | None = None,
     ) -> tuple[int, dict]:
         url = f'http://127.0.0.1:{self.port}/internal/apps/{alias}/call'
+        if tool_name == 'measure':
+            url = url.removesuffix('/call') + '/measure'
+            raw_body = json.dumps(arguments).encode()
         body = raw_body if raw_body is not None else json.dumps({'name': tool_name, 'arguments': arguments or {}}).encode('utf-8')
         headers = {
             'Authorization': f'Bearer {APP_TOKEN}',
@@ -334,10 +337,15 @@ class ComfyPCWorkflowAPITest(unittest.TestCase):
         quote_args = {k: v for k, v in invoke_args.items() if k != 'idempotency_key'}
         with self.store.transaction() as db:
             ledger_before = tuple(db.iterdump())
-        status, quote = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'comfyui.budget',
-                                        {'tool': 'api.invoke', 'arguments': quote_args})
+        status, _ = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'measure',
+                                    {**quote_args, 'version': None})
+        self.assertEqual(status, 400)
+        status, _ = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'measure',
+                                    {**quote_args, 'budget_limit': None})
+        self.assertEqual(status, 400)
+        status, quote = self._http_call(HEADLESS_ALIAS, self.member_non_admin, 'measure', quote_args)
         self.assertEqual(status, 200, quote)
-        self.assertEqual(quote['status'], 'unknown')
+        self.assertEqual(quote['status'], 'free' if quote['basis']['local_only'] else 'unknown')
         self.assertEqual(quote['basis']['version'], invoke_args['version'])
         self.assertEqual(quote['basis']['media_count'], 1)
         self.assertEqual(len(self.engine_runs), before)

@@ -319,30 +319,13 @@ class ServiceTest(unittest.TestCase):
         args = {'project_id': PROJECT, 'snapshot': snapshot(self.model)}
         with self.store.transaction() as db:
             ledger_before = tuple(db.iterdump())
-        status, rpc = self.call('comfyui.budget', {'tool': 'task.submit', 'arguments': args}, mcp=True)
-        self.assertEqual(status, 200)
-        quote = rpc['result']['structuredContent']
-        self.assertEqual(quote['status'], 'unknown')
-        self.assertEqual(quote['basis']['output_nodes'], 1)
-        self.assertIn({'width': 1024, 'height': 1024, 'batch_size': 1}, quote['basis']['specifications'])
-        self.assertIsNone(quote['points'])
-        self.assertIsNone(quote['items'][0]['amount'])
-        forbidden = snapshot(self.model)
-        forbidden['prompt']['1']['class_type'] = 'NotInCatalog'
-        self.assertNotEqual(self.call('comfyui.budget', {'tool': 'task.submit',
-                            'arguments': {**args, 'snapshot': forbidden}})[0], 200)
-        for target in ('instance.get', 'comfyui.budget', 'missing'):
-            self.assertEqual(self.call('comfyui.budget', {'tool': target, 'arguments': {}})[0], 404)
+        self.assertEqual(self.call('comfyui.budget', {'tool': 'task.submit', 'arguments': args})[0], 404)
         for key in ('budget_limit', 'approval', 'approved', 'approval_id', 'budget_approved', 'budgetApproved'):
-            rejected = {**args, key: None}
-            for name, payload in (('task.submit', rejected),
-                                  ('comfyui.budget', {'tool': 'task.submit', 'arguments': rejected}),
-                                  ('comfyui.budget', {'tool': 'task.submit', 'arguments': args, key: False})):
-                with self.subTest(tool=name, field=key):
-                    status, problem = self.call(name, payload)
-                    self.assertEqual(status, 400)
-                    self.assertEqual(problem['code'], 'unsupported_parameter')
-                    self.assertEqual(problem['field'], key)
+            with self.subTest(field=key):
+                status, problem = self.call('task.submit', {**args, key: None})
+                self.assertEqual(status, 400)
+                self.assertEqual(problem['code'], 'unsupported_parameter')
+                self.assertEqual(problem['field'], key)
         with self.store.transaction() as db:
             self.assertEqual(tuple(db.iterdump()), ledger_before)
 
@@ -447,7 +430,7 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn('result', value)
             if method == 'tools/list':
-                self.assertEqual(len(value['result']['tools']), 26)
+                self.assertEqual(len(value['result']['tools']), 25)
         status, _ = self.call('', {}, mcp=True, raw=encode({'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
         self.assertEqual(status, 202)
         status, _ = self.call('', {}, mcp=True, raw=encode({'jsonrpc': '2.0', 'method': 'tools/call', 'params': {'name': 'task.submit'}}))
