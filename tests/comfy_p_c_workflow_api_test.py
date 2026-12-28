@@ -54,6 +54,26 @@ class _ScopedProjectAccess:
             raise Error('FORBIDDEN', 403)
 
 
+class WorkflowMeasureTest(unittest.TestCase):
+    def test_local_nodes_need_matching_worker_and_fully_audited_graph(self):
+        from app.api_compiler import D4A_STATIC_NODE_CATALOG
+        from app.service import _verified_local_workflow, evaluate_published_workflow_digest_compatibility
+
+        published = 'sha256:' + 'a' * 64
+        graph = {'1': {'class_type': 'LoadImage'}}
+        for name in ('LoadImageMask', 'ControlNetLoader', 'ControlNetApplyAdvanced',
+                     'UpscaleModelLoader', 'ImageUpscaleWithModel'):
+            self.assertIn(name, D4A_STATIC_NODE_CATALOG)
+            graph['2'] = {'class_type': name}
+            for current in (None, 'sha256:' + 'b' * 64, published):
+                binding = evaluate_published_workflow_digest_compatibility(published, current_exec_digest=current)
+                self.assertEqual(_verified_local_workflow(graph, binding), current == published, name)
+        self.assertFalse(_verified_local_workflow({}, binding))
+        for name in ('VHS_LoadVideo', 'VHS_VideoCombine', 'IPAdapterModelLoader', 'UnknownNode'):
+            graph['3'] = {'class_type': name}
+            self.assertFalse(_verified_local_workflow(graph, binding), name)
+
+
 class ComfyPCWorkflowAPITest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

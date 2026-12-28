@@ -388,8 +388,7 @@ def _measure_published(service, principal, args):
     binding = evaluate_published_workflow_digest_compatibility(
         pub.get('worker_image_digest'), current_exec_digest=current, runner_config_mismatch=mismatch,
     )
-    local = bool(binding['available'] and prompt
-                 and all(n.get('class_type') in _LOCAL_NODES for n in prompt.values()))
+    local = _verified_local_workflow(prompt, binding)
     basis['local_only'] = local
     return {'tool': name, 'estimated_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
             'basis': basis, 'status': 'free' if local else 'unknown',
@@ -405,7 +404,14 @@ _LOCAL_NODES = frozenset({
     'LoraLoaderModelOnly', 'LoadImage', 'SaveImage', 'PreviewImage', 'ImageScale',
     'ImageScaleBy', 'UNETLoader', 'DualCLIPLoader', 'CLIPLoader', 'SaveVideo',
     'CreateVideo', 'SaveAnimatedWEBP', 'EmptySD3LatentImage', 'FluxGuidance',
+    'LoadImageMask', 'ControlNetLoader', 'ControlNetApplyAdvanced',
+    'UpscaleModelLoader', 'ImageUpscaleWithModel',
 })
+
+
+def _verified_local_workflow(prompt, binding):
+    return bool(binding['available'] and prompt
+                and all(node.get('class_type') in _LOCAL_NODES for node in prompt.values()))
 
 
 def measure_workflow(service, principal, args):
