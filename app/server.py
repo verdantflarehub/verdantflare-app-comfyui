@@ -372,13 +372,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not mcp:
                     if not isinstance(body, dict) or set(body) != {'name', 'arguments'}:
                         raise Error('INVALID_REQUEST')
-                    # Temporary compatibility for installed Image and Video clients only.
-                    if target_alias == HEADLESS_ALIAS and body['name'] == 'comfyui.budget':
-                        legacy = body['arguments']
-                        if (not isinstance(legacy, dict) or set(legacy) != {'tool', 'arguments'}
-                                or legacy['tool'] != 'api.invoke'):
-                            raise Error('UNKNOWN_TOOL', 404)
-                        return self.reply(200, measure_workflow(svc, principal, legacy['arguments']))
                     return self.reply(200, svc.call(target_alias, principal, body['name'], body['arguments'], _transport_authorized=True))
                 if (not isinstance(body, dict) or set(body) - {'jsonrpc', 'id', 'method', 'params'}
                         or body.get('jsonrpc') != '2.0' or not isinstance(body.get('method'), str)
